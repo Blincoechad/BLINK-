@@ -67,8 +67,8 @@ class Settings:
     # ---- brain ----
     brain: str = field(default_factory=lambda: _str("BLINK_BRAIN", "auto").lower())
     groq_api_key: str = field(default_factory=lambda: _str("GROQ_API_KEY"))
-    groq_model: str = field(default_factory=lambda: _str("GROQ_MODEL", "llama-3.3-70b-versatile"))
-    groq_fast_model: str = field(default_factory=lambda: _str("GROQ_FAST_MODEL", "llama-3.1-8b-instant"))
+    groq_model: str = field(default_factory=lambda: _str("GROQ_MODEL", "openai/gpt-oss-120b"))
+    groq_fast_model: str = field(default_factory=lambda: _str("GROQ_FAST_MODEL", "openai/gpt-oss-20b"))
     groq_rpm_limit: int = field(default_factory=lambda: _int("GROQ_RPM_LIMIT", 30))
     groq_rpd_limit: int = field(default_factory=lambda: _int("GROQ_RPD_LIMIT", 1000))
     groq_tpm_limit: int = field(default_factory=lambda: _int("GROQ_TPM_LIMIT", 12000))
@@ -87,6 +87,10 @@ class Settings:
     anthropic_smart_model: str = field(default_factory=lambda: _str("BLINK_SMART_MODEL", "claude-sonnet-5-5"))
 
     # ---- voice in ----
+    # WAKE_ENGINE=whisper: local whisper listens for WAKE_PHRASE as the first word ("Blink, what time is it?").
+    # WAKE_ENGINE=openwakeword: a trained .onnx model (OPENWAKEWORD_MODEL_PATH) or the 'hey jarvis' stand-in.
+    wake_engine: str = field(default_factory=lambda: _str("WAKE_ENGINE", "whisper").lower())
+    wake_phrase: str = field(default_factory=lambda: _str("WAKE_PHRASE", "blink").lower())
     wakeword_model_path: str = field(default_factory=lambda: _str("OPENWAKEWORD_MODEL_PATH"))
     wakeword_fallback_phrase: str = field(default_factory=lambda: _str("OPENWAKEWORD_FALLBACK_PHRASE", "hey_jarvis"))
     wakeword_threshold: float = field(default_factory=lambda: _float("WAKEWORD_THRESHOLD", 0.5))
@@ -182,7 +186,7 @@ class Settings:
             missing.append("GitHub token — GitHub tools are off")
         if not self.has_home_assistant:
             missing.append("Home Assistant — smart home is off")
-        if not self.wakeword_model_path:
+        if self.wake_engine == "openwakeword" and not self.wakeword_model_path:
             missing.append(f"custom 'Hey Blink' model — using '{self.wakeword_fallback_phrase}' stand-in")
         return missing
 

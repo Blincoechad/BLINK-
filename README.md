@@ -6,7 +6,7 @@ A J.A.R.V.I.S.-style voice assistant for Chad's Mac. Say the wake word anywhere 
 
 | Part | Free default | Optional paid upgrade |
 |---|---|---|
-| Wake word | openWakeWord (local) — "hey jarvis" stand-in until you train "Hey Blink" | — (Porcupine's free tier ended June 2026) |
+| Wake word | "Blink" — spotted by the local whisper.cpp server (`WAKE_ENGINE=whisper`); openWakeWord optional | — (Porcupine's free tier ended June 2026) |
 | Speech-to-text | whisper.cpp `base.en` (local, ~0.5 s) | Deepgram |
 | Voice | Piper `en_GB-alan-medium` (local) → macOS `say -v Daniel` fallback | ElevenLabs |
 | Brain | Groq free tier (fast chat) + Claude Code `claude -p` on your subscription (private data, dev jobs, hard questions) | Anthropic API |
@@ -23,7 +23,7 @@ cd ~/DesktopFolders/WebsiteBuild/B_L_I_N_K
 ```
 That's it once setup is done (below). The orb appears bottom-right; BLINK greets you.
 
-- **Talk:** say **"Hey Jarvis"** (until "Hey Blink" is trained), press **⌥ Space**, or double-click the orb.
+- **Talk:** start with **"Blink"**, either in one breath ("Blink, what time is it?") or on its own and then your request. "Hey Blink" works too. Or press **⌥ Space**, or double-click the orb.
 - **HUD:** click the orb, or say *"show the HUD"*.
 - **Menu:** right-click the orb → Mute mic · Push to talk · Stop speaking · Open HUD · Settings (.env) · Quit.
 - **Stop:** *"Blink, stand down"* / *"Blink, cancel"*, the HUD's **Stop** button, or `Esc` in the HUD.
@@ -92,7 +92,7 @@ Makes everyday chat fast (~0.5 s to first word instead of ~2 s).
 2. Left menu → **API Keys** → **Create API Key** → name it `BLINK` → copy it.
 3. In `.env`: `GROQ_API_KEY=gsk_…`
 4. Never add a payment method — the free tier needs none.
-Free limits for `llama-3.3-70b-versatile` (Dec 2026): about 30 requests/min, 1,000 requests/day, 12,000 tokens/min. Check **console.groq.com → Settings → Limits** for your account's exact numbers and copy them into `GROQ_*_LIMIT` in `.env`. BLINK warns at 80% and switches to Claude Code at 100%.
+Free limits for `openai/gpt-oss-120b` (Dec 2026; Groq retired the Llama 3.x models): about 30 requests/min, 1,000 requests/day, 12,000 tokens/min. Check **console.groq.com → Settings → Limits** for your account's exact numbers and copy them into `GROQ_*_LIMIT` in `.env`. BLINK warns at 80% and switches to Claude Code at 100%.
 
 ### Claude Code — FREE on your subscription
 Already installed and logged in. BLINK runs `claude -p` with your subscription for private data (email, texts, contacts, memories), developer jobs and complex questions. `CLAUDE_CODE_DAILY_SOFT_LIMIT=150` is BLINK's own cap to protect your plan's limits; the HUD also shows your plan's 5-hour usage as reported by Claude Code.
@@ -125,14 +125,19 @@ Set `JOBFISHER_API_URL` / `BUDGET_API_URL` when those apps expose an API. The ad
 
 ---
 
-## Training the "Hey Blink" wake word (free, ~1 hour, mostly waiting)
+## How the "Blink" wake word works
+With `WAKE_ENGINE=whisper` (the default), BLINK cuts the mic audio into bursts of speech and has the local whisper.cpp server transcribe each one (about 0.5 s). It wakes only when **Blink is the first word** (after an optional "hey"/"ok"). "Don't blink", "a blank page" and "link the file" don't trigger it. Nothing leaves the Mac; Deepgram is never used for this. In tests with 7 macOS voices it caught 48 of 49 wake phrases with 0 false triggers in 42 other sentences.
+- Change the name with `WAKE_PHRASE=` in `.env`.
+- Trade-off: whisper runs on every burst of speech the mic hears, so a TV or a nearby conversation costs some CPU. If that matters, train a tiny always-on model (below) and set `WAKE_ENGINE=openwakeword`.
+
+## Training an openWakeWord model (optional; free, ~1 hour, mostly waiting)
 openWakeWord trains a custom model from synthetic speech in a free Google Colab notebook. No recordings are needed.
 1. Open **https://github.com/dscripka/openWakeWord** → `notebooks/automatic_model_training.ipynb` → **Open in Colab** (or upload the notebook at colab.research.google.com).
 2. **Runtime → Change runtime type → T4 GPU** (free).
 3. In the config cell set `target_phrase = "hey blink"` and `model_name = "hey_blink"`. Optional: add near-misses like "hey blank" or "hey link" as negatives.
 4. **Runtime → Run all.** It generates thousands of synthetic clips, augments them and trains (~45–60 minutes).
 5. Download the resulting `hey_blink.onnx` from the Colab file browser.
-6. Move it to `models/hey_blink.onnx` and set `OPENWAKEWORD_MODEL_PATH=models/hey_blink.onnx` in `.env`.
+6. Move it to `models/hey_blink.onnx` and set `OPENWAKEWORD_MODEL_PATH=models/hey_blink.onnx` and `WAKE_ENGINE=openwakeword` in `.env`.
 7. Restart BLINK and say **"Hey Blink"**. Too sensitive or not sensitive enough? Adjust `WAKEWORD_THRESHOLD` (0.3–0.8).
 
 ---

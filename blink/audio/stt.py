@@ -112,37 +112,44 @@ class WhisperCppSTT:
                 self._server.kill()
         self._server_ok = False
 
-    async def transcribe(self, audio: np.ndarray) -> str:
+    async def transcribe(self, audio: np.ndarray, prompt: str = "", track: bool = True) -> str:
+        """`prompt` biases the vocabulary (e.g. the wake word); `track=False` skips the usage log."""
         started = time.time()
         wav = to_wav_bytes(audio)
         text = ""
         if self._server_ok:
             try:
                 async with httpx.AsyncClient(timeout=30) as c:
+                    data = {"response_format": "json", "temperature": "0.0"}
+                    if prompt:
+                        data["prompt"] = prompt
                     r = await c.post(f"http://127.0.0.1:{WHISPER_PORT}/inference",
-                                     files={"file": ("audio.wav", wav, "audio/wav")},
-                                     data={"response_format": "json", "temperature": "0.0"})
+                                     files={"file": ("audio.wav", wav, "audio/wav")}, data=data)
                     r.raise_for_status()
                     text = r.json().get("text", "")
             except (httpx.HTTPError, ValueError) as e:
                 log.warning("whisper-server failed (%s); falling back to whisper-cli", e)
                 self._server_ok = False
         if not self._server_ok and not text:
-            text = await self._cli(wav)
-        get_tracker().log("whisper_cpp", self.model_name, "stt", seconds=len(audio) / SAMPLE_RATE)
+            text = await self._cli(wav, prompt)
+        if track:
+            get_tracker().log("whisper_cpp", self.model_name, "stt", seconds=len(audio) / SAMPLE_RATE)
         log.debug("whisper %.0f ms", (time.time() - started) * 1000)
         return clean_transcript(text)
 
-    async def _cli(self, wav: bytes) -> str:
+    async def _cli(self, wav: bytes, prompt: str = "") -> str:
         if not self.cli:
             raise RuntimeError(self.problem())
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
             f.write(wav)
             path = f.name
         try:
+            args = [self.cli, "-m", str(self.model_path), "-f", path, "-t", str(self.cfg.whisper_threads),
+                    "-l", "en", "-nt", "-np"]
+            if prompt:
+                args += ["--prompt", prompt]
             proc = await asyncio.create_subprocess_exec(
-                self.cli, "-m", str(self.model_path), "-f", path, "-t", str(self.cfg.whisper_threads),
-                "-l", "en", "-nt", "-np", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
             )
             out, _ = await asyncio.wait_for(proc.communicate(), 60)
             return out.decode(errors="ignore")
