@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'">
+  <title>BLINK orb — state preview</title>
+  <style>
+    body { margin: 0; background: #050C17; color: #6E93AD; font: 12px -apple-system, sans-serif;
+           display: flex; flex-wrap: wrap; gap: 18px; padding: 24px; }
+    figure { margin: 0; text-align: center; }
+    canvas { width: 200px; height: 200px; display: block; }
+    figcaption { letter-spacing: .2em; text-transform: uppercase; margin-top: 6px; color: #4FD8FF; }
+  </style>
+</head>
+<body>
+  <!-- Open this file in a browser to see every orb state with simulated levels. -->
+  <script src="orb-renderer.js"></script>
+  <script>
+    const states = ['idle', 'listening', 'thinking', 'speaking', 'error', 'muted'];
+    const orbs = states.map((s) => {
+      const fig = document.createElement('figure');
+      const c = document.createElement('canvas');
+      const cap = document.createElement('figcaption');
+      cap.textContent = s;
+      fig.append(c, cap);
+      document.body.appendChild(fig);
+      const o = new OrbRenderer(c);
+      o.setState(s === 'muted' ? 'idle' : s);
+      if (s === 'muted') o.setMuted(true);
+      o.start();
+      return { s, o };
+    });
+    setInterval(() => {
+      const t = performance.now() / 1000;
+      for (const { s, o } of orbs) {
+        if (s === 'listening') o.setMicLevel(Math.abs(Math.sin(t * 3.1)) * 0.8 * (Math.sin(t * 0.7) > -0.3 ? 1 : 0.1));
+        if (s === 'speaking') o.setVoiceLevel(0.25 + Math.abs(Math.sin(t * 7.3) * Math.sin(t * 2.1)) * 0.7);
+        if (s === 'error' && Math.floor(t) % 3 === 0) o.setState('error');
+      }
+    }, 50);
+  </script>
+</body>
+</html>

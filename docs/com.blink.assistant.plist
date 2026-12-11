@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  OPTIONAL: start BLINK at login. NOT installed automatically.
+  Install:   cp docs/com.blink.assistant.plist ~/Library/LaunchAgents/ && launchctl load ~/Library/LaunchAgents/com.blink.assistant.plist
+  Remove:    launchctl unload ~/Library/LaunchAgents/com.blink.assistant.plist && rm ~/Library/LaunchAgents/com.blink.assistant.plist
+  See docs/LAUNCH_AT_LOGIN.md.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.blink.assistant</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>-lc</string>
+    <string>/Users/chadblincoe/DesktopFolders/WebsiteBuild/B_L_I_N_K/run_blink.sh</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/chadblincoe/DesktopFolders/WebsiteBuild/B_L_I_N_K</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <false/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>StandardOutPath</key>
+  <string>/Users/chadblincoe/DesktopFolders/WebsiteBuild/B_L_I_N_K/blink/logs/launchagent.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/chadblincoe/DesktopFolders/WebsiteBuild/B_L_I_N_K/blink/logs/launchagent.err.log</string>
+</dict>
+</plist>

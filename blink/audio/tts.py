@@ -295,6 +295,7 @@ class Speaker:
         self._current = None
         self._tasks: list[asyncio.Task] = []
         self.first_audio_at: float | None = None
+        self.silent = False           # --silent: go through every step but don't play audio (testing)
         self.use_sounddevice = True
         try:
             import sounddevice  # noqa: F401
@@ -377,6 +378,14 @@ class Speaker:
             if gen != self._gen:
                 continue
             self.state.set(State.SPEAKING)
+            if self.silent:
+                log.info("(silent) %s", text)
+                if self.first_audio_at is None:
+                    self.first_audio_at = time.time()
+                await asyncio.sleep(min(0.3, len(audio) / rate))
+                if gen == self._gen:
+                    self._done_one()
+                continue
             pb = _Playback(audio, rate) if self.use_sounddevice else _AfplayPlayback(audio, rate)
             self._current = pb
             try:

@@ -1,0 +1,13 @@
+{
+  "name": "blink-ui",
+  "version": "1.0.0",
+  "description": "BLINK orb + HUD (Electron)",
+  "main": "main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "^39.0.0"
+  }
+}

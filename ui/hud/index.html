@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src ws://127.0.0.1:*">
+  <title>BLINK — HUD</title>
+  <link rel="stylesheet" href="hud.css">
+</head>
+<body>
+  <div class="scanlines" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">B·L·I·N·K</span>
+      <span class="brand-sub">Blincoe's Intelligent Network Kernel</span>
+    </div>
+    <div class="clock">
+      <div id="time">--:--</div>
+      <div id="date">—</div>
+    </div>
+    <div class="conn"><span id="conn-dot" class="dot off"></span><span id="conn-text">Connecting…</span></div>
+  </header>
+
+  <main class="grid">
+    <!-- Left column -->
+    <section class="col left">
+      <article class="panel" id="p-weather">
+        <h2>Weather <span class="tag" id="w-loc">—</span></h2>
+        <div class="big" id="w-temp">--°</div>
+        <div class="sub cap" id="w-cond">—</div>
+        <div class="row-3" id="w-days"></div>
+      </article>
+
+      <article class="panel" id="p-event">
+        <h2>Next event</h2>
+        <div class="big small" id="e-next">—</div>
+        <div class="sub" id="e-when"></div>
+        <ul class="list" id="e-today"></ul>
+      </article>
+
+      <article class="panel" id="p-mail">
+        <h2>Inbox</h2>
+        <div class="big" id="m-unread">—</div>
+        <div class="sub">important unread</div>
+      </article>
+    </section>
+
+    <!-- Centre -->
+    <section class="col centre">
+      <div class="orb-stage">
+        <canvas id="hud-orb" aria-label="BLINK orb"></canvas>
+        <div class="orb-state" id="orb-state">Idle</div>
+      </div>
+      <form class="command" id="cmd-form" autocomplete="off">
+        <button type="button" class="btn icon" id="btn-ptt" title="Push to talk (⌥ Space)">◉</button>
+        <input id="cmd" type="text" placeholder="Message BLINK — or ⌥ Space to talk" aria-label="Message BLINK">
+        <button type="submit" class="btn">Send</button>
+        <button type="button" class="btn ghost" id="btn-mute" title="Mute microphone">Mute</button>
+        <button type="button" class="btn ghost warn" id="btn-stop" title="Stand down">Stop</button>
+      </form>
+      <div class="alert-bar" id="alert-bar" role="status" aria-live="polite"></div>
+    </section>
+
+    <!-- Right column -->
+    <section class="col right">
+      <article class="panel transcript-panel">
+        <h2>Transcript</h2>
+        <div class="transcript" id="transcript" aria-live="polite"></div>
+      </article>
+    </section>
+  </main>
+
+  <footer class="bottom">
+    <article class="panel" id="p-quota">
+      <h2>Free-tier quota <span class="tag" id="q-spend">$0.00 today</span></h2>
+      <div class="meter"><label>Groq · today</label><div class="bar"><i id="q-groq"></i></div><span id="q-groq-t">—</span></div>
+      <div class="meter"><label>Groq · minute</label><div class="bar"><i id="q-groq-m"></i></div><span id="q-groq-m-t">—</span></div>
+      <div class="meter"><label>Claude Code · today</label><div class="bar"><i id="q-cc"></i></div><span id="q-cc-t">—</span></div>
+      <div class="meter"><label>Claude plan · 5 h</label><div class="bar"><i id="q-sub"></i></div><span id="q-sub-t">—</span></div>
+    </article>
+    <article class="panel" id="p-systems">
+      <h2>Systems</h2>
+      <dl class="kv" id="sys"></dl>
+    </article>
+    <article class="panel" id="p-setup">
+      <h2>Setup <span class="tag" id="setup-count"></span></h2>
+      <ul class="list small" id="missing"></ul>
+      <button class="btn ghost tiny" id="btn-env" type="button">Open .env</button>
+    </article>
+  </footer>
+
+  <script src="../shared/blink-socket.js"></script>
+  <script src="../orb/orb-renderer.js"></script>
+  <script src="hud.js"></script>
+</body>
+</html>

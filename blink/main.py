@@ -21,7 +21,7 @@ from blink.config import settings
 from blink.cost.tracker import get_tracker
 from blink.events import bus, set_main_loop
 from blink.state import State, machine
-from blink.tools.registry import load_all_tools
+from blink.tools.registry import load_all_tools, set_notifier
 
 log = logging.getLogger("blink")
 
@@ -52,6 +52,7 @@ class Blink:
         self.alerts_held = False
         self._register_intents()
         self._wire_optional_parts()
+        set_notifier(self.speak_alert)       # background jobs (e.g. Claude Code builds) report back out loud
 
     # ------------------------------------------------------------------ wiring
     def _register_intents(self) -> None:
@@ -156,7 +157,7 @@ class Blink:
         print(f"{CYAN}Goodbye, sir.{RESET}")
 
     async def run_full(self, with_mic: bool = True, with_ui: bool = True, with_scheduler: bool = True,
-                       wake_word: bool = True) -> None:
+                       wake_word: bool = True, silent: bool = False) -> None:
         """Voice loop + UI server + proactive scheduler, until Ctrl-C or 'Quit' from the orb."""
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
@@ -173,11 +174,15 @@ class Blink:
             tasks.append(asyncio.create_task(self.server.run(stop)))
         from blink.audio.pipeline import VoicePipeline
         self.voice = VoicePipeline(self.agent, mic=with_mic, wake_word=wake_word)
+        self.voice.speaker.silent = silent
         tasks.append(asyncio.create_task(self.voice.run(stop)))
         if with_scheduler:
-            from blink.proactive.scheduler import ProactiveScheduler
-            self.scheduler = ProactiveScheduler(self)
-            self.scheduler.start()
+            try:
+                from blink.proactive.scheduler import ProactiveScheduler
+                self.scheduler = ProactiveScheduler(self)
+                self.scheduler.start()
+            except Exception as e:
+                log.warning("proactive scheduler unavailable: %s", e)
 
         for line in self.startup_report():
             log.info(line)
@@ -211,6 +216,7 @@ def main() -> None:
     g.add_argument("--server", action="store_true", help="UI server + HUD text input, no microphone")
     p.add_argument("--ptt", action="store_true", help="push-to-talk only (no wake word)")
     p.add_argument("--no-scheduler", action="store_true", help="disable proactive alerts")
+    p.add_argument("--silent", action="store_true", help="don't play audio (testing)")
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args()
     setup_logging(args.verbose)
@@ -221,11 +227,12 @@ def main() -> None:
         if args.text:
             await app.run_text()
         elif args.voice:
-            await app.run_full(with_ui=False, with_scheduler=not args.no_scheduler, wake_word=not args.ptt)
+            await app.run_full(with_ui=False, with_scheduler=not args.no_scheduler, wake_word=not args.ptt,
+                               silent=args.silent)
         elif args.server:
-            await app.run_full(with_mic=False, with_scheduler=not args.no_scheduler)
+            await app.run_full(with_mic=False, with_scheduler=not args.no_scheduler, silent=args.silent)
         else:
-            await app.run_full(with_scheduler=not args.no_scheduler, wake_word=not args.ptt)
+            await app.run_full(with_scheduler=not args.no_scheduler, wake_word=not args.ptt, silent=args.silent)
 
     try:
         asyncio.run(runner())
