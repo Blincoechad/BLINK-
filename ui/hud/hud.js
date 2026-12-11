@@ -5,7 +5,7 @@
 (function () {
   'use strict';
   const api = window.blink || {};
-  const port = (api.config && api.config.wsPort) || 8765;
+  const port = (api.config && api.config.wsPort) || 47823;
   const $ = (id) => document.getElementById(id);
 
   const orb = new OrbRenderer($('hud-orb'), { particles: 120 });

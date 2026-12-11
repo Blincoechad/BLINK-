@@ -74,6 +74,8 @@ class Blink:
             return "Holding your alerts, sir. Say 'resume alerts' when you want them back."
 
         async def resume(_t: str) -> str:
+            if self.scheduler:
+                return await self.scheduler.resume()    # also reads out what came in while held
             self.alerts_held = False
             bus.emit("status", {"panel": "alerts", "held": False})
             return "Alerts are back on."

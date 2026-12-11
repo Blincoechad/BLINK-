@@ -27,7 +27,7 @@ function readEnv() {
   return env;
 }
 const ENV = readEnv();
-const WS_PORT = parseInt(ENV.BLINK_WS_PORT || process.env.BLINK_WS_PORT || '8765', 10);
+const WS_PORT = parseInt(ENV.BLINK_WS_PORT || process.env.BLINK_WS_PORT || '47823', 10);
 const HOTKEY = 'Alt+Space';
 
 let orbWin = null;

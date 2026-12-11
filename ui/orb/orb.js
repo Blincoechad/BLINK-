@@ -6,7 +6,7 @@
 (function () {
   'use strict';
   const api = window.blink || {};                // from preload.js
-  const port = (api.config && api.config.wsPort) || 8765;
+  const port = (api.config && api.config.wsPort) || 47823;
   const wrap = document.getElementById('orb-wrap');
   const caption = document.getElementById('caption');
   const orb = new OrbRenderer(document.getElementById('orb'), { particles: 60 });

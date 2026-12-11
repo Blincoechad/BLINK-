@@ -29,7 +29,7 @@ for a in "$@"; do
 done
 
 PORT=$(grep -E '^BLINK_WS_PORT=' .env 2>/dev/null | cut -d= -f2 | cut -d' ' -f1)
-PORT=${PORT:-8765}
+PORT=${PORT:-47823}
 
 if [ "$UI" = "0" ]; then
   exec "$PY" -m blink.main --voice "${BACKEND_ARGS[@]+"${BACKEND_ARGS[@]}"}"

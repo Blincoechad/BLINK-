@@ -7,7 +7,7 @@
 (function (global) {
   'use strict';
   class BlinkSocket {
-    constructor(port = 8765) {
+    constructor(port = 47823) {
       this.url = `ws://127.0.0.1:${port}`;
       this.handlers = {};
       this.connected = false;

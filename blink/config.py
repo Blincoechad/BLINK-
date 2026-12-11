@@ -128,7 +128,7 @@ class Settings:
     briefing_time: str = field(default_factory=lambda: _str("BLINK_BRIEFING_TIME", "08:00"))
     briefing_days: str = field(default_factory=lambda: _str("BLINK_BRIEFING_DAYS", "mon-fri"))
     conversation_idle_min: int = field(default_factory=lambda: _int("BLINK_CONVERSATION_IDLE_MIN", 10))
-    ws_port: int = field(default_factory=lambda: _int("BLINK_WS_PORT", 8765))
+    ws_port: int = field(default_factory=lambda: _int("BLINK_WS_PORT", 47823))
     important_senders: list[str] = field(default_factory=lambda: _list("BLINK_IMPORTANT_SENDERS"))
 
     # ---- paths ----

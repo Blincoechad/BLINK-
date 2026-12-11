@@ -200,7 +200,9 @@ class Agent:
                 if reply:
                     self.conversation.add_user(text)
                     self.conversation.add_assistant(reply)
-                    await say(reply)
+                    splitter = SentenceSplitter()
+                    for sentence in splitter.feed(reply) + splitter.flush():
+                        await say(sentence)
                     self._finish(result, started, stt_ms, text)
                     return result
 

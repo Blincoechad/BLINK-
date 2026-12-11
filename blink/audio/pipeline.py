@@ -27,6 +27,7 @@ from blink.audio.vad import VAD, drain, record_utterance
 from blink.audio.wakeword import PushToTalk, load_wake_word
 from blink.config import Settings, settings as default_settings
 from blink.events import bus
+from blink.speech_text import SentenceSplitter, clean_for_speech
 from blink.state import State, machine
 
 log = logging.getLogger("blink.audio.pipeline")
@@ -65,7 +66,9 @@ class VoicePipeline:
     async def say_now(self, text: str) -> None:
         """Speak something proactively (greeting, alerts, briefing)."""
         async with self._busy:
-            await self.speaker.speak(text)
+            splitter = SentenceSplitter()
+            for sentence in splitter.feed(text) + splitter.flush():   # first words start sooner
+                await self.speaker.speak(clean_for_speech(sentence))
             await self.speaker.wait_idle(timeout=120)
             machine.set(State.IDLE)
 

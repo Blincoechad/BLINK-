@@ -6,7 +6,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 const portArg = process.argv.find((a) => a.startsWith('--blink-ws-port='));
-const wsPort = portArg ? parseInt(portArg.split('=')[1], 10) : 8765;
+const wsPort = portArg ? parseInt(portArg.split('=')[1], 10) : 47823;
 
 contextBridge.exposeInMainWorld('blink', {
   config: { wsPort },
