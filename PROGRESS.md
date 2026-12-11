@@ -2,7 +2,7 @@
 
 **Cost:** ✅ Running on the 100% free stack: Groq free tier (once its key is added) + Claude Code `claude -p` on the existing subscription, whisper.cpp, Piper / macOS `say`, openWakeWord, Open-Meteo, DuckDuckGo, SQLite + ChromaDB, Electron. `BLINK_DAILY_BUDGET_USD=0.00`, so paid providers are never called. Spend during the build: **$0.00**.
 
-**Status: BUILD COMPLETE.** All phases are built, tested and committed. 102 automated tests pass. What's left needs your voice, your eyes, your permission clicks, or your free keys (below).
+**Status: BUILD COMPLETE.** All phases are built, tested and committed. 130 automated tests pass (after the 2026-12-11 fixes below). What's left needs your voice, your eyes, your permission clicks, or your free keys (below).
 
 ## Environment (checked 2026-12-11)
 - macOS 26.7.1, Intel i9-9880H (x86_64), Homebrew 7.0.9, git 2.55, ffmpeg 9.0.1, Node 25.5 / npm 11.8, Claude Code 2.1.345
@@ -15,10 +15,10 @@
 ## Checklist
 - [x] Phase 1 – Foundation and text chat with personality
 - [x] Phase 2 – Voice in/out (STT, sentence-chunked TTS ×3 engines with fallback, barge-in, latency logging)
-- [x] Phase 3 – Wake word (openWakeWord stand-in, ⌥ Space fallback, ~5% CPU, stand-down kill switch)
-- [x] Phase 4 – Tools (registry + confirm flow, 62 tools)
+- [x] Phase 3 – Wake word (now "Blink" via local whisper; openWakeWord optional; ⌥ Space fallback; stand-down kill switch)
+- [x] Phase 4 – Tools (registry + confirm flow, 63 tools incl. find_and_open)
 - [x] Phase 5 – Long-term memory (SQLite + ChromaDB, auto-retrieval)
-- [x] Phase 6 – Orb and HUD (Electron, WebSocket, run_blink.sh, LaunchAgent written but not installed)
+- [x] Phase 6 – Orb and HUD (Electron, WebSocket, run_blink.sh; LaunchAgent installed 2026-12-11)
 - [x] Phase 7 – Proactive alerts and morning briefing
 - [x] Phase 8 – Smart home (Home Assistant, optional)
 - [x] Final – Full suite green, README, docs/TESTING.md, docs/PERMISSIONS.md, this summary
@@ -35,19 +35,28 @@
 - **Phase 8:** lights / plugs / thermostat by friendly name. Without HA configured it says "smart home isn't set up yet."
 - **Latency:** an end-to-end voice turn (synthetic speech → whisper → Claude Code → Piper) took **2.2–2.5 s** from end of speech to first audio, inside the 2–3 s target even without Groq. Putting tomorrow's forecast into the context cut a weather turn from 5.0 s to 2.5 s.
 
+### Fixes after the build (2026-12-11)
+- **Silent voice turns:** Groq retired `llama-3.3-70b-versatile` and `llama-3.1-8b-instant` (HTTP 404), so every turn fell back to Claude Code (10–20 s). Now `openai/gpt-oss-120b` / `openai/gpt-oss-20b`; tool calls verified live.
+- **Wake word "Blink":** `WAKE_ENGINE=whisper` transcribes short bursts locally and wakes when Blink is the first word ("Blink, what time is it?" in one breath). 48/49 wake phrases, 0/42 false triggers on 7 synthetic voices. Speech recorded while BLINK was talking is ignored (its greeting woke it once).
+- **Mic diagnostics:** logs push-to-talk, empty listens and blank transcripts; warns on the orb when the mic sends pure digital silence (macOS blocking it).
+- **LaunchAgent installed and running.** The plist now sets PATH (nvm Node for the orb, `~/.local/bin` for Claude Code). Under launchd the permissions belong to Python.app, not the terminal; Microphone granted. The backend waits in the mic call until Microphone is decided.
+- **Opening folders by name:** the brain guessed literal paths (`~/Desktop/Cleaning Site Build`) for folders really named `CleaningSiteBuild` / `FinalProjectPM`, and once replied without calling a tool. New `find_and_open` tool resolves the spoken name with Spotlight (`mdfind`, home folder only): exact name with spaces/case/punctuation ignored, spelled-out names (`blink` → `B_L_I_N_K`), nested matches drop out, a spoken location narrows, a match used 60+ days more recently wins, otherwise BLINK asks which one; none → says so. The agent now holds back "Opening it" replies to open requests until a tool has actually run, nudges the brain once if it didn't call one, and admits it otherwise. Verified live under the LaunchAgent: "open my B_L_I_N_K folder" → `find_and_open` → Finder in 1.7 s.
+- **Tests no longer write to the real `blink/logs/actions.log`** (they were adding fake "texted Mom" entries).
+- **Folder access under the LaunchAgent (probe as a launchd job, same Python):** Desktop, Documents, Downloads, Pictures, DesktopFolders and Spotlight are allowed. iCloud Drive didn't answer within 8 s (a permission prompt was probably waiting). `~/Library/Messages` is blocked until Full Disk Access is granted.
+
 ## Needs Chad to verify
 Full checklist: `docs/TESTING.md` → "Manual checklist". The main items:
-1. **Permissions** (docs/PERMISSIONS.md): Microphone, Accessibility, Automation (Messages / Contacts / System Events / Finder), Full Disk Access (reading texts), Screen Recording (screenshots), all for Terminal.
+1. **Permissions** (docs/PERMISSIONS.md, docs/LAUNCH_AT_LOGIN.md): BLINK runs from the LaunchAgent, so grant them to **Python.app** (path in LAUNCH_AT_LOGIN.md), not Terminal. Microphone ✅. Still to do: Accessibility, iCloud Drive (answer the prompt), Automation (Messages / Contacts / System Events / Finder, asked on first use), Full Disk Access (reading texts), Screen Recording (screenshots).
 2. **Real microphone:** wake word from across the room, ⌥ Space, end-of-speech timing, barge-in on laptop speakers (tune `BARGE_IN_ECHO_FACTOR` if BLINK interrupts itself).
 3. **Pick a voice:** `.venv/bin/python -m blink.audio.tts --compare`.
 4. **Texts and calls through the iPhone** (Continuity settings in PERMISSIONS.md). Test with "no" first, then "yes".
 5. **Orb on your desktop:** looks, dimming after 30 s, drag + remembered position, right-click menu, ⌥ Space (another app may already own it).
-6. **Train "Hey Blink"** (README → free Colab notebook, ~1 hour), then set `OPENWAKEWORD_MODEL_PATH`.
+6. **Wake word in your room:** say "Blink" from across the room; check that conversation and TV don't wake it. Optional: train an openWakeWord model (README) for lower CPU.
 7. **Do Not Disturb:** create the two Shortcuts `BLINK DND On` / `BLINK DND Off`.
-8. **Optional:** LaunchAgent for start at login (docs/LAUNCH_AT_LOGIN.md). Not installed.
+8. **Opening by name:** "open WebsiteBuild", "open final project" (should ask which one), "open zebra plans" (should say it found nothing).
 
 ## Keys still needed (all free; step-by-step instructions in README → Keys)
-1. **`GROQ_API_KEY`**: console.groq.com, no card. Makes small talk faster; until then Claude Code handles every turn (works, ~2–2.5 s).
+1. ~~`GROQ_API_KEY`~~ added. Free-tier per-minute limits were hit during heavy use on 2026-12-11; BLINK then falls back to Claude Code.
 2. **Google OAuth `credentials.json`** → `blink/secrets/credentials.json`, then `.venv/bin/python -m blink.tools.google --auth`. Turns on Gmail, Calendar, calendar alerts, and email in the briefing.
 3. **`GITHUB_TOKEN`**: fine-grained, read-only.
 4. Later / optional: `HA_URL` + `HA_TOKEN`, `JOBFISHER_API_URL`, `BUDGET_API_URL`.

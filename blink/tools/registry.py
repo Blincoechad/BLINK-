@@ -169,7 +169,7 @@ def tool(name: str, description: str, params: dict | None = None, required: list
 def load_all_tools() -> ToolRegistry:
     """Import every tool module so their @tool decorators run."""
     import importlib
-    for mod in ("info", "system_mac", "developer", "phone", "google", "github_tools", "my_apps",
+    for mod in ("info", "system_mac", "files", "developer", "phone", "google", "github_tools", "my_apps",
                 "smarthome", "memory_tools", "blink_tools"):
         try:
             importlib.import_module(f"blink.tools.{mod}")

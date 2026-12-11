@@ -240,7 +240,8 @@ async def open_url(url: str):
     return {"opened": url} if r.ok else _fail(r, "open the link")
 
 
-@tool("open_file", "Open a file or folder (Finder path, ~ allowed) with its default app.",
+@tool("open_file", "Open a file or folder by its exact full path (~ allowed), e.g. a path find_and_open returned. "
+      "For a name Chad says ('open WebsiteBuild'), use find_and_open instead — don't guess paths.",
       {"path": {"type": "string"}}, required=["path"], category="mac")
 async def open_file(path: str):
     p = Path(path).expanduser()

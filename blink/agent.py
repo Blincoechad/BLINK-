@@ -72,6 +72,15 @@ CATEGORY_KEYWORDS = {
 }
 CORE_CATEGORIES = {"core", "memory"}
 
+# "Open WebsiteBuild" must end in a tool call, not a reply that only *says* it opened something.
+ACTION_REQUEST_RE = re.compile(r"\b(open|launch|pull up|bring up|show me|reveal)\b", re.I)
+CLAIMS_DONE_RE = re.compile(r"\b(opening|opened|(?:it's|is|now|'s) open|launching|launched|pull(?:ing|ed) up|"
+                            r"bringing up|brought up|here (?:it is|you go)|there you go|on (?:your|the) screen)\b"
+                            r"|\bdone,? sir\b|\ball done\b", re.I)
+NO_TOOL_NUDGE = ("You replied as if the action was done, but you did not call any tool, so nothing happened. "
+                 "Call the right tool now (find_and_open for a file or folder he named, open_app for an app, "
+                 "open_url for a website). Don't reply in text first.")
+
 
 def select_categories(text: str, previous: set[str] | None = None) -> set[str]:
     cats = set(CORE_CATEGORIES)
@@ -230,9 +239,21 @@ class Agent:
         if route != "fast" and order and order[0] == "claude_code":
             await say("One moment, sir.")
 
+        wants_action = bool(ACTION_REQUEST_RE.search(text))
+        nudged = False
         for _round in range(MAX_TOOL_ROUNDS):
             splitter = SentenceSplitter()
             text_out, calls = "", []
+            # Until a tool has run for an action request, hold the words back: they may be a false "Opening it".
+            hold = wants_action and not result.tools_used
+            held: list[str] = []
+
+            async def out(sentence: str) -> None:
+                if hold:
+                    held.append(sentence)
+                else:
+                    await say(sentence)
+
             async for ev in self.router.stream(system, self.conversation.history(), tool_schemas, route=route):
                 if self._cancelled:
                     break
@@ -241,7 +262,7 @@ class Agent:
                         result.first_token_ms = (time.time() - started) * 1000
                     text_out += ev.text
                     for sentence in splitter.feed(ev.text):
-                        await say(sentence)
+                        await out(sentence)
                 elif ev.type == "tool_call":
                     calls.append(ev.tool_call)
                 elif ev.type == "notice":
@@ -249,6 +270,20 @@ class Agent:
                     await say(ev.text)
             result.provider = self.router.last_provider
             for sentence in splitter.flush():
+                await out(sentence)
+            if hold and not calls and not self._cancelled and self._claims_without_acting(text_out):
+                if not nudged:
+                    log.warning("brain claimed an action without a tool call; asking it to call the tool: %r",
+                                text_out[:120])
+                    nudged = True
+                    self.conversation.add({"role": "system", "content": NO_TOOL_NUDGE})
+                    continue
+                log.warning("brain still didn't call a tool for %r", text[:80])
+                line = "I'm afraid I didn't manage to actually do that, sir. Could you say it again?"
+                self.conversation.add_assistant(line)
+                await say(line)
+                return
+            for sentence in held:
                 await say(sentence)
             if self._cancelled:
                 self.conversation.add_assistant(text_out + " [interrupted]")
@@ -282,6 +317,14 @@ class Agent:
                     route = "private"   # private data must not go back to Groq
             # loop: let the brain read the tool results and answer
         await say("I've gone round in circles on that one, sir. Could you rephrase?")
+
+    @staticmethod
+    def _claims_without_acting(reply: str) -> bool:
+        """A reply to an action request that says it's done (or says nothing) but isn't a question."""
+        r = reply.strip()
+        if r.endswith("?"):
+            return False            # "Which one, sir?" is a fair answer
+        return not r or bool(CLAIMS_DONE_RE.search(r))
 
     async def _resolve_pending(self, text: str, say: Speak, result: TurnResult) -> None:
         pending, self.pending = self.pending, None

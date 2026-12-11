@@ -42,3 +42,10 @@ def mock_transport(status: int = 200, body: bytes = b"", capture: list | None = 
             capture.append(json.loads(request.content or b"{}"))
         return httpx.Response(status, content=body, headers={"content-type": "text/event-stream"})
     return httpx.MockTransport(handler)
+
+
+@pytest.fixture(autouse=True)
+def _private_actions_log(tmp_path, monkeypatch):
+    """Tool executions in tests must not land in the real blink/logs/actions.log."""
+    from blink.tools import registry as reg_mod
+    monkeypatch.setattr(reg_mod, "ACTIONS_LOG", tmp_path / "actions.log")
