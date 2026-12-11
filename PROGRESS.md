@@ -16,7 +16,7 @@
 - [x] Phase 1 – Foundation and text chat with personality
 - [x] Phase 2 – Voice in/out (STT, sentence-chunked TTS ×3 engines with fallback, barge-in, latency logging)
 - [x] Phase 3 – Wake word (openWakeWord stand-in, ⌥ Space fallback, ~5% CPU, stand-down kill switch)
-- [x] Phase 4 – Tools (registry + confirm flow, 52 tools)
+- [x] Phase 4 – Tools (registry + confirm flow, 62 tools)
 - [x] Phase 5 – Long-term memory (SQLite + ChromaDB, auto-retrieval)
 - [x] Phase 6 – Orb and HUD (Electron, WebSocket, run_blink.sh, LaunchAgent written but not installed)
 - [x] Phase 7 – Proactive alerts and morning briefing
