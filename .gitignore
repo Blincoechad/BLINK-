@@ -25,3 +25,6 @@ ui/electron/out/
 
 # macOS
 .DS_Store
+
+# Locally built tools (whisper.cpp)
+vendor/

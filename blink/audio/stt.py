@@ -53,8 +53,12 @@ def clean_transcript(text: str) -> str:
 
 
 def _find_bin(name: str) -> str | None:
-    return shutil.which(name) or next((str(p) for p in (Path("/usr/local/bin") / name, Path("/opt/homebrew/bin") / name)
-                                       if p.exists()), None)
+    """PATH, Homebrew, or the copy built inside the project (vendor/whisper.cpp, see scripts/build_whisper.sh)."""
+    if Path(name).is_absolute():
+        return name if Path(name).exists() else None
+    local = default_settings.root / "vendor" / "whisper.cpp" / "build" / "bin" / name
+    candidates = (local, Path("/usr/local/bin") / name, Path("/opt/homebrew/bin") / name)
+    return shutil.which(name) or next((str(p) for p in candidates if p.exists()), None)
 
 
 class WhisperCppSTT:

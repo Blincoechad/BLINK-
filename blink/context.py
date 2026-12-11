@@ -128,6 +128,12 @@ class SituationalContext:
             s += f"; today high {today.get('high')}°F, low {today.get('low')}°F"
             if today.get("rain_chance") is not None:
                 s += f", {today['rain_chance']}% chance of rain"
+        days = w.get("days") or []
+        if len(days) > 1:   # tomorrow too, so "what about tomorrow?" needs no tool call
+            t = days[1]
+            s += f". Tomorrow: {t.get('conditions')}, high {t.get('high')}°F, low {t.get('low')}°F"
+            if t.get("rain_chance") is not None:
+                s += f", {t['rain_chance']}% chance of rain"
         return s + "."
 
     @staticmethod
