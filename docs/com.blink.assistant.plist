@@ -18,6 +18,13 @@
   </array>
   <key>WorkingDirectory</key>
   <string>/Users/chadblincoe/DesktopFolders/WebsiteBuild/B_L_I_N_K</string>
+  <!-- launchd starts with a bare PATH and bash -l has no profile here: add Node (nvm, for the orb's
+       Electron launcher), Claude Code (~/.local/bin) and Homebrew. Update the node version if nvm changes it. -->
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/Users/chadblincoe/.nvm/versions/node/v25.5.0/bin:/Users/chadblincoe/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>

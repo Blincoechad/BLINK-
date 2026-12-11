@@ -179,8 +179,11 @@ class VoicePipeline:
             if self._trigger.is_set():
                 log.info("push-to-talk")
                 return ("ptt", "", None)
-            if audio is None or self.mic.muted or self.speaker.speaking:
-                continue        # silence, or BLINK hearing its own voice from the speakers
+            if audio is None or self.mic.muted:
+                continue
+            if self._overlaps_own_voice(audio):
+                log.debug("ignored speech that overlapped BLINK's own voice")
+                continue
             if len(audio) / 16000 >= wake.MAX_SECONDS - 0.1:
                 continue        # long talk in the room, not a command
             t0 = time.time()
@@ -271,6 +274,17 @@ class VoicePipeline:
                 continue
             machine.set(State.IDLE)
             return
+
+    def _overlaps_own_voice(self, audio: np.ndarray) -> bool:
+        """
+        Was BLINK talking at any point while this clip was recorded? Then the clip may be its own
+        voice from the speakers (its greeting starts with "BLINK…"), so it must not wake it.
+        The clip ended ~VAD_SILENCE_MS ago and lasted len(audio); 0.5 s margin for room echo.
+        """
+        if self.speaker.speaking:
+            return True
+        window = len(audio) / 16000 + self.cfg.vad_silence_ms / 1000 + 0.5
+        return time.monotonic() - self.speaker.last_audio_end < window
 
     def _wants_follow_up(self, follow_ups: int) -> bool:
         last = (self.agent.conversation.messages[-1:] or [{}])[0].get("content") or ""

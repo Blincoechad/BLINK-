@@ -200,3 +200,16 @@ def test_mic_warns_once_on_digital_silence():
     assert len(alerts) == 1 and "Microphone" in alerts[0]["text"]
     mic._check_silent(np.ones(FRAME_SAMPLES, dtype=np.int16))
     assert not mic._warned_silent
+
+
+def test_wake_ignores_blinks_own_voice(cfg):
+    """BLINK's greeting ("BLINK online…") from the speakers must not wake it."""
+    import time
+    import types
+    from blink.audio.pipeline import VoicePipeline
+    vp = VoicePipeline(types.SimpleNamespace(on_kill=None), cfg=cfg)
+    clip = np.zeros(16000 * 2, dtype=np.int16)                    # a 2 s clip that just ended
+    vp.speaker.last_audio_end = time.monotonic() - 1.0             # BLINK stopped talking 1 s ago
+    assert vp._overlaps_own_voice(clip)
+    vp.speaker.last_audio_end = time.monotonic() - 10.0            # long before the clip
+    assert not vp._overlaps_own_voice(clip)
