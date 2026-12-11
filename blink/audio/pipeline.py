@@ -77,6 +77,7 @@ class VoicePipeline:
     # ------------------------------------------------------------------ main loop
     async def run(self, stop: asyncio.Event) -> None:
         self.speaker.start()
+        asyncio.create_task(self.speaker.tts.warm_up())
         loop = asyncio.get_running_loop()
         if self.want_mic:
             self.mic_ok = self.mic.start()

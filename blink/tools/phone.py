@@ -94,7 +94,9 @@ async def resolve_recipient(to: str) -> tuple[str | None, str, list[dict]]:
 
 # ============================================================================ texts
 def _send_readback(a: dict) -> str:
-    return f"Texting {a.get('to')}: '{a.get('message')}'. Shall I send it, sir?"
+    msg = str(a.get("message", "")).strip()
+    end = "" if msg[-1:] in ".!?" else "."
+    return f"Texting {a.get('to')}: '{msg}'{end} Shall I send it, sir?"
 
 
 @tool("send_text", "Send a text message (iMessage, or SMS through the iPhone) to a contact name or phone number.",

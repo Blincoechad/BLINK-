@@ -10,6 +10,7 @@ psutil>=5.9
 sounddevice>=0.4.7          # mic + speaker I/O (needs Homebrew portaudio)
 webrtcvad-wheels>=2.0.14    # voice activity detection (end-of-speech + barge-in)
 openwakeword>=0.6           # free, local wake word
+scikit-learn>=1.3           # imported by openwakeword 0.6 but not declared as a dependency
 onnxruntime==1.23.2          # last release with Intel-Mac wheels (Python 3.11-3.13)
 piper-tts>=1.2              # free local neural voice
 pynput>=1.7                 # global push-to-talk hotkey (terminal mode)

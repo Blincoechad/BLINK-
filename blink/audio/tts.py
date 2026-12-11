@@ -163,6 +163,13 @@ class TTS:
         o = self.order()
         return o[0] if o else "none"
 
+    async def warm_up(self) -> None:
+        """Load the voice model now (Piper takes ~5 s the first time) so the first reply isn't slow."""
+        try:
+            await self.synthesize("Ready.")
+        except Exception as e:
+            log.warning("TTS warm-up failed: %s", e)
+
     async def synthesize(self, text: str) -> tuple[np.ndarray, int]:
         last: Exception | None = None
         for name in self.order():
@@ -389,3 +396,32 @@ class Speaker:
             self._current = None
             if gen == self._gen:
                 self._done_one()
+
+
+# ============================================================================ voice comparison
+async def _compare() -> None:
+    """python -m blink.audio.tts --compare : hear each free British voice, then set PIPER_VOICE / TTS_ENGINE."""
+    line = "Good evening, sir. It's seventy-four degrees in Lakeland, and your next class starts at four."
+    candidates = [PiperTTS(voice="en_GB-alan-medium"), PiperTTS(voice="en_GB-northern_english_male-medium"),
+                  SayTTS(voice="Daniel")]
+    speaker = Speaker(TTS())
+    for i, eng in enumerate(candidates, 1):
+        label = getattr(eng, "voice_name", None) or f"macOS say -v {eng.voice}"
+        if not eng.available():
+            print(f"{i}. {label}: not available")
+            continue
+        print(f"{i}. {label}")
+        audio, rate = await eng.synthesize(line)
+        pb = _Playback(audio, rate) if speaker.use_sounddevice else _AfplayPlayback(audio, rate)
+        pb.start()
+        while not pb.done.is_set():
+            await asyncio.sleep(0.05)
+        pb.close()
+        await asyncio.sleep(0.6)
+    print("\nPick one in .env:  TTS_ENGINE=piper + PIPER_VOICE=<name>   or   TTS_ENGINE=say")
+
+
+if __name__ == "__main__":
+    import sys
+    if "--compare" in sys.argv:
+        asyncio.run(_compare())

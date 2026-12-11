@@ -65,6 +65,8 @@ class OpenWakeWord:
 
     def process(self, frame: np.ndarray) -> bool:
         """Feed 30 ms frames; returns True once when the wake word is heard."""
+        if self.model is None:
+            return False
         self._buf = np.concatenate([self._buf, frame])
         fired = False
         while len(self._buf) >= OWW_CHUNK:

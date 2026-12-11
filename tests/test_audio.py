@@ -1,0 +1,155 @@
+"""Voice pipeline pieces, tested with synthetic audio — no microphone or speakers needed."""
+import asyncio
+import threading
+
+import numpy as np
+import pytest
+
+from blink.audio import tts as tts_mod
+from blink.audio.bargein import BargeInDetector
+from blink.audio.mic import FRAME_SAMPLES, rms
+from blink.audio.stt import clean_transcript, to_wav_bytes
+from blink.audio.vad import VAD, record_utterance
+from blink.events import EventBus
+from blink.state import StateMachine
+
+
+class EnergyVAD(VAD):
+    """Deterministic VAD for tests: loud frame = speech."""
+    def __init__(self):
+        self._vad = None
+        self.energy_threshold = 0.05
+
+
+def tone(amplitude: float) -> np.ndarray:
+    t = np.arange(FRAME_SAMPLES) / 16000
+    return (np.sin(2 * np.pi * 220 * t) * amplitude * 32767).astype(np.int16)
+
+
+SILENCE = np.zeros(FRAME_SAMPLES, dtype=np.int16)
+
+
+async def test_record_utterance_stops_after_silence():
+    q = asyncio.Queue()
+    for _ in range(5):
+        q.put_nowait(SILENCE)
+    for _ in range(30):                 # 900 ms of "speech"
+        q.put_nowait(tone(0.3))
+    for _ in range(30):                 # 900 ms of silence (> 700 ms)
+        q.put_nowait(SILENCE)
+    audio = await record_utterance(q, EnergyVAD(), silence_ms=700)
+    assert audio is not None
+    assert 0.8 < len(audio) / 16000 < 1.6
+
+
+async def test_record_utterance_times_out_without_speech():
+    q = asyncio.Queue()
+    for _ in range(40):
+        q.put_nowait(SILENCE)
+    assert await record_utterance(q, EnergyVAD(), start_timeout=0.01) is None
+
+
+def test_barge_in_ignores_own_echo_but_hears_chad():
+    d = BargeInDetector(EnergyVAD(), echo_factor=2.5, sustain_ms=240)
+    # BLINK playing at rms ~0.1; mic hears its echo at similar level -> no trigger
+    assert not any(d.feed(tone(0.12), playback_level=0.1) for _ in range(20))
+    d.reset()
+    # Chad speaks much louder than the echo for > 240 ms -> trigger
+    assert any(d.feed(tone(0.6), playback_level=0.1) for _ in range(12))
+
+
+def test_rms_and_wav():
+    assert rms(SILENCE) == 0.0
+    assert to_wav_bytes(tone(0.2))[:4] == b"RIFF"
+
+
+def test_whisper_hallucinations_dropped():
+    assert clean_transcript(" [BLANK_AUDIO] ") == ""
+    assert clean_transcript("Thank you.") == ""
+    assert clean_transcript(" What's the\nweather? ") == "What's the weather?"
+
+
+# ---------------------------------------------------------------- Speaker (sentence-chunked TTS)
+class FakeEngine:
+    name = "fake"
+
+    def __init__(self, fail=False):
+        self.fail = fail
+        self.said = []
+
+    def available(self):
+        return True
+
+    async def synthesize(self, text):
+        if self.fail:
+            raise RuntimeError("boom")
+        self.said.append(text)
+        return np.full(2205, 1000, dtype=np.int16), 22050    # 0.1 s
+
+
+class FakePlayback:
+    played = []
+
+    def __init__(self, audio, rate):
+        self.audio, self.done = audio, threading.Event()
+
+    def start(self):
+        FakePlayback.played.append(len(self.audio))
+        threading.Timer(0.1, self.done.set).start()
+
+    def level(self):
+        return 0.1
+
+    def stop(self):
+        self.done.set()
+
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def speaker(monkeypatch):
+    monkeypatch.setattr(tts_mod, "_Playback", FakePlayback)
+    FakePlayback.played = []
+    t = tts_mod.TTS()
+    eng = FakeEngine()
+    t.engines = {"piper": eng, "say": FakeEngine(), "elevenlabs": FakeEngine()}
+    t.order = lambda: ["piper", "say"]
+    sp = tts_mod.Speaker(t, bus=EventBus(), state=StateMachine(EventBus()))
+    sp.use_sounddevice = True
+    sp.engine = eng
+    return sp
+
+
+async def test_speaker_plays_sentences_in_order(speaker):
+    for s in ["One.", "Two.", "Three."]:
+        await speaker.speak(s)
+    await speaker.wait_idle(5)
+    assert speaker.engine.said == ["One.", "Two.", "Three."]
+    assert len(FakePlayback.played) == 3 and not speaker.speaking
+    await speaker.close()
+
+
+async def test_speaker_stop_drops_queue(speaker):
+    for s in ["One.", "Two.", "Three.", "Four."]:
+        await speaker.speak(s)
+    await asyncio.sleep(0.05)
+    speaker.stop()
+    await asyncio.sleep(0.3)
+    assert len(FakePlayback.played) <= 2 and not speaker.speaking
+    await speaker.close()
+
+
+async def test_tts_falls_back_when_engine_fails():
+    t = tts_mod.TTS()
+    good = FakeEngine()
+    t.engines = {"piper": FakeEngine(fail=True), "say": good, "elevenlabs": FakeEngine()}
+    t.order = lambda: ["piper", "say"]
+    await t.synthesize("hello")
+    assert good.said == ["hello"]
+
+
+def test_paid_tts_off_without_budget(cfg):
+    import dataclasses
+    el = tts_mod.ElevenLabsTTS(dataclasses.replace(cfg, elevenlabs_api_key="k", elevenlabs_voice_id="v"))
+    assert not el.available()
