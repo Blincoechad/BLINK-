@@ -1,0 +1,346 @@
+"""
+The Agent: one conversational turn, start to finish.
+
+    reply = await agent.handle("text Mom on my way", speak=my_async_speak_fn)
+
+Steps for each turn:
+  1. Kill switch ("Blink, stand down" / "cancel") — stop everything, return to idle.
+  2. A pending confirmation? A clear "yes" runs the tool; anything else cancels it.
+  3. Local intents (quota, hold alerts, briefing...) that need no LLM.
+  4. Build the system prompt: persona + situational context + relevant memories + summary.
+  5. Stream the brain's reply, split into sentences, hand each sentence to `speak` while
+     the rest is still generating. Run tool calls; `confirm` tools stop and ask first.
+  6. Log latency and keep short-term memory tidy.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Awaitable, Callable
+
+from blink.brain.base import ProviderUnavailable
+from blink.brain.router import BrainRouter, classify
+from blink.config import Settings, settings as default_settings
+from blink.context import SituationalContext
+from blink.cost.tracker import CostTracker, get_tracker
+from blink.events import EventBus, bus as default_bus
+from blink.memory.short_term import Conversation
+from blink.speech_text import SentenceSplitter, clean_for_speech
+from blink.state import State, StateMachine, machine as default_machine
+from blink.tools.registry import ToolRegistry, registry as default_registry
+
+log = logging.getLogger("blink.agent")
+
+Speak = Callable[[str], Awaitable[None]]
+
+MAX_TOOL_ROUNDS = 5
+CONFIRM_TTL = 90  # seconds a read-back stays valid
+
+KILL_RE = re.compile(
+    r"^\W*(?:(?:hey\s+)?blink\W*)?(stand down|cancel( that| it)?|never\s?mind|abort|stop( talking| that)?|be quiet|quiet|shut up|silence)\W*$"
+    r"|\bstand down\b",
+    re.I,
+)
+YES_RE = re.compile(
+    r"^\W*(?:(?:yes|yeah|yep|yup|aye)(?:\s+(?:please|sir|blink))?|confirm(?:ed)?|do it|send it|go ahead|affirmative|proceed|"
+    r"make the call|place (?:it|the call)|call (?:him|her|them)|delete it|push it|commit it|quit it|go for it|please do)\b",
+    re.I,
+)
+NEGATION_RE = re.compile(r"\b(no|not|don'?t|wait|hold on|stop|cancel|never)\b", re.I)
+
+# Keyword -> tool categories. Sending only relevant tools keeps each Groq request small
+# (free-tier token limits) and helps the model pick the right one.
+CATEGORY_KEYWORDS = {
+    "mac": r"\b(open|launch|quit|close|focus|switch to|app|apps|window|minimi[sz]e|maximi[sz]e|full ?screen|move|resize|"
+           r"volume|louder|quieter|mute|brightness|dim|brighter|screenshot|screen ?shot|clipboard|copy|paste|lock|sleep|"
+           r"restart|shortcut|do not disturb|focus mode|url|website|file|folder|finder|running)\b",
+    "phone": r"\b(text|texts|message|messages|imessage|sms|call|ring|phone|facetime|contact|number)\b",
+    "google": r"\b(e-?mails?|inbox|gmail|unread|reply|draft|calendar|schedule|meeting|event|appointment|tomorrow|today|"
+              r"next|class|shift|agenda|free)\b",
+    "dev": r"\b(project|scaffold|server|dev server|npm|node|vite|python script|run (the )?script|git|commit|push|status|"
+           r"build|code|repo folder|trash|delete)\b",
+    "github": r"\b(github|repo|repos|repositories|pull requests?|prs?|issues?|commits?)\b",
+    "info": r"\b(search|look up|google it|news|headlines|stock|stocks|share price|crypto|bitcoin|btc|ethereum|eth|"
+            r"price of|summari[sz]e|article|link|url|wikipedia|who is|what is|weather|forecast|rain|temperature)\b",
+    "my_apps": r"\b(job|jobs|application|applications|jobfisher|interview|budget|spend|left this week|money|"
+               r"mybudgetdash|expenses?)\b",
+    "home": r"\b(lights?|lamp|plug|thermostat|temperature in|heat|cool|ac|air conditioning|home assistant|scene)\b",
+    "memory": r"\b(remember|recall|forget|what do you know|do you remember|note that|my favou?rite)\b",
+}
+CORE_CATEGORIES = {"core", "memory"}
+
+
+def select_categories(text: str, previous: set[str] | None = None) -> set[str]:
+    cats = set(CORE_CATEGORIES)
+    for cat, pattern in CATEGORY_KEYWORDS.items():
+        if re.search(pattern, text, re.I):
+            cats.add(cat)
+    # Short follow-ups ("and tomorrow?", "do that again") reuse the last turn's tools.
+    if previous and len(text.split()) <= 8:
+        cats |= previous
+    return cats
+
+
+@dataclass
+class PendingAction:
+    call: dict
+    readback: str
+    created: float = field(default_factory=time.time)
+    route: str = "fast"
+
+
+@dataclass
+class TurnResult:
+    reply: str = ""
+    provider: str | None = None
+    killed: bool = False
+    awaiting_confirmation: bool = False
+    first_token_ms: float | None = None
+    total_ms: float | None = None
+    tools_used: list[str] = field(default_factory=list)
+
+
+Intent = tuple[re.Pattern, Callable[[str], Awaitable[str | None]]]
+
+
+class Agent:
+    def __init__(self, router: BrainRouter | None = None, tools: ToolRegistry | None = None,
+                 context: SituationalContext | None = None, conversation: Conversation | None = None,
+                 cfg: Settings | None = None, tracker: CostTracker | None = None, bus: EventBus | None = None,
+                 state: StateMachine | None = None) -> None:
+        self.cfg = cfg or default_settings
+        self.router = router or BrainRouter(self.cfg, tracker)
+        self.tools = tools or default_registry
+        self.context = context or SituationalContext(self.cfg)
+        self.conversation = conversation or Conversation(self.cfg.conversation_idle_min, self._summarize)
+        self._tracker = tracker
+        self.bus = bus or default_bus
+        self.state = state or default_machine
+        self.pending: PendingAction | None = None
+        self.intents: list[Intent] = []
+        self.memory_retriever: Callable[[str], Awaitable[str]] | None = None   # set in Phase 5
+        self.on_kill: Callable[[], Awaitable[None]] | None = None              # voice layer stops audio
+        self._last_categories: set[str] = set()
+        self._persona_template = self.cfg.persona_path.read_text()
+        self._cancelled = False
+
+    @property
+    def tracker(self) -> CostTracker:
+        return self._tracker or get_tracker()
+
+    # ------------------------------------------------------------------ setup
+    def add_intent(self, pattern: str, handler: Callable[[str], Awaitable[str | None]]) -> None:
+        self.intents.append((re.compile(pattern, re.I), handler))
+
+    def persona(self) -> str:
+        return self._persona_template.replace("{user_name}", self.cfg.user_name)
+
+    async def system_prompt(self, user_text: str) -> str:
+        parts = [self.persona(), await self.context.build()]
+        if self.memory_retriever:
+            try:
+                mem = await self.memory_retriever(user_text)
+                if mem:
+                    parts.append("# Things you remember about him (use naturally, don't recite)\n" + mem)
+            except Exception as e:
+                log.info("memory retrieval failed: %s", e)
+        if self.conversation.summary:
+            parts.append("# Earlier in this conversation\n" + self.conversation.summary)
+        return "\n\n".join(parts)
+
+    def cancel(self) -> None:
+        """Called by the voice layer on barge-in: stop generating as soon as possible."""
+        self._cancelled = True
+
+    # ------------------------------------------------------------------ turn
+    async def handle(self, user_text: str, speak: Speak, stt_ms: float | None = None,
+                     log_latency: bool = True) -> TurnResult:
+        started = time.time()
+        self._log_latency = log_latency
+        self._cancelled = False
+        text = user_text.strip()
+        result = TurnResult()
+        if not text:
+            return result
+        self.bus.emit("transcript", {"who": "user", "text": text})
+        await self.conversation.maybe_reset()
+
+        async def say(line: str) -> None:
+            line = clean_for_speech(line)
+            if not line:
+                return
+            result.reply = (result.reply + " " + line).strip()
+            await speak(line)
+
+        # 1. kill switch
+        if KILL_RE.search(text):
+            self.pending = None
+            result.killed = True
+            if self.on_kill:
+                await self.on_kill()
+            await say("Standing down.")
+            self._finish(result, started, stt_ms, text)
+            self.state.set(State.IDLE)
+            return result
+
+        # 2. pending confirmation
+        if self.pending:
+            await self._resolve_pending(text, say, result)
+            self._finish(result, started, stt_ms, text)
+            return result
+
+        # 3. local intents
+        for pattern, handler in self.intents:
+            if pattern.search(text):
+                self.state.set(State.THINKING)
+                reply = await handler(text)
+                if reply:
+                    self.conversation.add_user(text)
+                    self.conversation.add_assistant(reply)
+                    await say(reply)
+                    self._finish(result, started, stt_ms, text)
+                    return result
+
+        # 4-5. the brain
+        self.state.set(State.THINKING)
+        route = classify(text)
+        self.conversation.add_user(text)
+        try:
+            await self._run_brain(text, route, say, result, started)
+        except ProviderUnavailable as e:
+            log.error("no brain: %s", e)
+            self.state.error(str(e))
+            await say("I'm afraid I've no brain to think with at the moment, sir. Check the Groq key or that Claude Code is logged in.")
+        await self.conversation.maybe_trim()
+        self._finish(result, started, stt_ms, text)
+        return result
+
+    async def _run_brain(self, text: str, route: str, say: Speak, result: TurnResult, started: float) -> None:
+        cats = select_categories(text, self._last_categories)
+        self._last_categories = cats - CORE_CATEGORIES
+        tool_schemas = self.tools_for(cats)
+        system = await self.system_prompt(text)
+
+        order = [p for p in self.router.order(route) if self.router.providers[p].available()]
+        if route != "fast" and order and order[0] == "claude_code":
+            await say("One moment, sir.")
+
+        for _round in range(MAX_TOOL_ROUNDS):
+            splitter = SentenceSplitter()
+            text_out, calls = "", []
+            async for ev in self.router.stream(system, self.conversation.history(), tool_schemas, route=route):
+                if self._cancelled:
+                    break
+                if ev.type == "text":
+                    if result.first_token_ms is None:
+                        result.first_token_ms = (time.time() - started) * 1000
+                    text_out += ev.text
+                    for sentence in splitter.feed(ev.text):
+                        await say(sentence)
+                elif ev.type == "tool_call":
+                    calls.append(ev.tool_call)
+                elif ev.type == "notice":
+                    self.bus.emit("alert", {"level": "info", "text": ev.text})
+                    await say(ev.text)
+            result.provider = self.router.last_provider
+            for sentence in splitter.flush():
+                await say(sentence)
+            if self._cancelled:
+                self.conversation.add_assistant(text_out + " [interrupted]")
+                return
+
+            if not calls:
+                self.conversation.add_assistant(text_out)
+                return
+
+            self.conversation.add_assistant(text_out, calls)
+            for call in calls:
+                tool = self.tools.get(call["name"])
+                result.tools_used.append(call["name"])
+                if tool and await tool.needs_confirmation(call["arguments"]):
+                    readback = tool.readback_text(call["arguments"])
+                    self.pending = PendingAction(call=call, readback=readback, route=route)
+                    self.conversation.add_tool_result(call["id"], call["name"],
+                                                      "Not executed yet: waiting for Chad's spoken confirmation.")
+                    # Any further calls in this batch are skipped until he answers.
+                    for other in calls[calls.index(call) + 1:]:
+                        self.conversation.add_tool_result(other["id"], other["name"], "Skipped.")
+                    self.conversation.add_assistant(readback)
+                    self.bus.emit("confirm_request", {"tool": call["name"], "args": call["arguments"], "text": readback})
+                    result.awaiting_confirmation = True
+                    await say(readback)
+                    return
+                self.bus.emit("status", {"panel": "activity", "text": f"Running {call['name']}"})
+                outcome = await self.tools.execute(call["name"], call["arguments"])
+                self.conversation.add_tool_result(call["id"], call["name"], outcome.content, private=outcome.private)
+                if outcome.private and route == "fast":
+                    route = "private"   # private data must not go back to Groq
+            # loop: let the brain read the tool results and answer
+        await say("I've gone round in circles on that one, sir. Could you rephrase?")
+
+    async def _resolve_pending(self, text: str, say: Speak, result: TurnResult) -> None:
+        pending, self.pending = self.pending, None
+        self.conversation.add_user(text)
+        expired = time.time() - pending.created > CONFIRM_TTL
+        if expired or not YES_RE.search(text) or NEGATION_RE.search(text):
+            line = "That request timed out, sir — cancelled." if expired else "Cancelled, sir."
+            self.conversation.add({"role": "system", "content": f"{pending.call['name']} was cancelled; not executed."})
+            self.conversation.add_assistant(line)
+            await say(line)
+            self.state.set(State.IDLE)
+            return
+        self.state.set(State.THINKING)
+        call = pending.call
+        result.tools_used.append(call["name"])
+        outcome = await self.tools.execute(call["name"], call["arguments"], confirmed=True)
+        self.conversation.add({"role": "system", "content": f"{call['name']} executed after confirmation. Result: "
+                               f"{outcome.content[:1500]}", "private": outcome.private})
+        if outcome.ok:
+            line = outcome.spoken or "Done, sir."
+        else:
+            err = (outcome.data or {}).get("error", "") if isinstance(outcome.data, dict) else ""
+            line = outcome.spoken or f"That didn't go through, sir. {err}".strip()
+            self.state.error(err or "tool failed")
+        self.conversation.add_assistant(line)
+        await say(line)
+
+    def tools_for(self, categories: set[str]) -> list[dict]:
+        names = [n for n, t in self.tools.tools.items() if t.category in categories and t.is_available()]
+        return self.tools.schemas(names)
+
+    def _finish(self, result: TurnResult, started: float, stt_ms: float | None, text: str) -> None:
+        result.total_ms = (time.time() - started) * 1000
+        self.bus.emit("transcript", {"who": "blink", "text": result.reply, "provider": result.provider})
+        if not getattr(self, "_log_latency", True):
+            return
+        try:
+            self.tracker.log_latency(result.provider or "local", stt_ms, result.first_token_ms, None,
+                                     result.total_ms, text)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------ helpers
+    async def _summarize(self, previous: str, messages: list[dict]) -> str:
+        """Cheap summary for short-term memory (Groq fast model, else Claude Code haiku)."""
+        transcript = "\n".join(
+            f"{m['role']}: {m.get('content') or ''}" for m in messages
+            if m["role"] in ("user", "assistant") and m.get("content")
+        )[-6000:]
+        prompt = (f"Previous summary: {previous or 'none'}\n\nNew conversation:\n{transcript}\n\n"
+                  "Write a 2-4 sentence summary of what Chad asked and what was done, for BLINK's memory.")
+        has_private = any(m.get("private") for m in messages)
+        return await self.router.complete("You summarise conversations tersely.",
+                                          [{"role": "user", "content": prompt}],
+                                          route="private" if has_private else "fast", fast_model=True)
+
+    async def one_shot(self, prompt: str, route: str = "fast") -> str:
+        """A single LLM call outside the conversation (alerts, briefing wording)."""
+        return await self.router.complete(self.persona(), [{"role": "user", "content": prompt}], route=route,
+                                          fast_model=False)
+
+
+def tool_result_json(data) -> str:
+    return data if isinstance(data, str) else json.dumps(data, default=str)

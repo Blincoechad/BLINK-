@@ -1,0 +1,30 @@
+# ---- Core ----
+python-dotenv>=1.0
+httpx>=0.27
+websockets>=13.0
+apscheduler>=3.10,<4
+numpy>=1.26,<3
+psutil>=5.9
+
+# ---- Audio (Phase 2/3) ----
+sounddevice>=0.4.7          # mic + speaker I/O (needs Homebrew portaudio)
+webrtcvad-wheels>=2.0.14    # voice activity detection (end-of-speech + barge-in)
+openwakeword>=0.6           # free, local wake word
+onnxruntime==1.23.2          # last release with Intel-Mac wheels (Python 3.11-3.13)
+piper-tts>=1.2              # free local neural voice
+pynput>=1.7                 # global push-to-talk hotkey (terminal mode)
+
+# ---- Memory (Phase 5) ----
+chromadb>=0.5
+bcrypt>=4.0,<5               # chromadb dependency; 5.x has no Intel-Mac wheel
+
+# ---- Integrations (Phase 4) ----
+ddgs>=6.0                   # DuckDuckGo search, no key
+feedparser>=6.0             # news RSS
+google-api-python-client>=2.100
+google-auth-oauthlib>=1.2
+google-auth-httplib2>=0.2
+
+# ---- Tests ----
+pytest>=8.0
+pytest-asyncio>=0.23

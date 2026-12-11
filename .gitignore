@@ -1,0 +1,27 @@
+# Secrets — never commit
+.env
+blink/secrets/
+credentials.json
+token.json
+
+# Runtime data
+blink/logs/*
+!blink/logs/.gitkeep
+blink/data/*
+!blink/data/.gitkeep
+models/*
+!models/.gitkeep
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Node / Electron
+node_modules/
+ui/electron/dist/
+ui/electron/out/
+
+# macOS
+.DS_Store

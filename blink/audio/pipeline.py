@@ -1,0 +1,259 @@
+"""
+The voice loop.
+
+    idle (wake word / ⌥ Space / orb click)
+      -> listening (record until ~700 ms of silence)
+      -> thinking  (whisper.cpp -> agent -> brain, streaming)
+      -> speaking  (sentence-by-sentence TTS, barge-in watched)
+      -> idle      (or straight back to listening after a question / confirmation)
+
+Without a microphone it still works: the HUD's text box and proactive alerts call
+handle_text() / say_now(), and BLINK answers out loud.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+
+import numpy as np
+
+from blink.agent import Agent
+from blink.audio.bargein import BargeInDetector, watch_for_barge_in
+from blink.audio.mic import MicStream
+from blink.audio.stt import STT
+from blink.audio.tts import Speaker, TTS
+from blink.audio.vad import VAD, drain, record_utterance
+from blink.audio.wakeword import PushToTalk, load_wake_word
+from blink.config import Settings, settings as default_settings
+from blink.events import bus
+from blink.state import State, machine
+
+log = logging.getLogger("blink.audio.pipeline")
+
+
+class VoicePipeline:
+    def __init__(self, agent: Agent, mic: bool = True, wake_word: bool = True, cfg: Settings | None = None) -> None:
+        self.cfg = cfg or default_settings
+        self.agent = agent
+        self.want_mic = mic
+        self.want_wake = wake_word
+        self.mic = MicStream()
+        self.vad = VAD(self.cfg.vad_aggressiveness)
+        self.stt = STT(self.cfg)
+        self.speaker = Speaker(TTS(self.cfg))
+        self.wake = None
+        self.ptt: PushToTalk | None = None
+        self._trigger = asyncio.Event()
+        self._busy = asyncio.Lock()
+        self.mic_ok = False
+        self.status: dict = {}
+        agent.on_kill = self._on_kill
+
+    # ------------------------------------------------------------------ control
+    def trigger_listen(self) -> None:
+        """Push-to-talk / orb click / 'ptt' from the UI."""
+        self._trigger.set()
+
+    def set_muted(self, muted: bool) -> None:
+        self.mic.muted = muted
+        machine.set_muted(muted)
+
+    async def _on_kill(self) -> None:
+        self.speaker.stop()
+
+    async def say_now(self, text: str) -> None:
+        """Speak something proactively (greeting, alerts, briefing)."""
+        async with self._busy:
+            await self.speaker.speak(text)
+            await self.speaker.wait_idle(timeout=120)
+            machine.set(State.IDLE)
+
+    async def handle_text(self, text: str) -> None:
+        """Typed input from the HUD: same agent, spoken reply."""
+        async with self._busy:
+            await self._converse(text, stt_ms=None)
+
+    # ------------------------------------------------------------------ main loop
+    async def run(self, stop: asyncio.Event) -> None:
+        self.speaker.start()
+        loop = asyncio.get_running_loop()
+        if self.want_mic:
+            self.mic_ok = self.mic.start()
+        if self.mic_ok and not self.stt.available():
+            log.warning("STT unavailable: %s", self.stt.problem())
+        if self.mic_ok:
+            await self.stt.start()
+            if self.want_wake:
+                self.wake = await asyncio.to_thread(load_wake_word, self.cfg)
+            self.ptt = PushToTalk(self.cfg.push_to_talk_hotkey, self.trigger_listen)
+            if not self.ptt.start(loop):
+                log.info("terminal push-to-talk unavailable: %s", self.ptt.error)
+        self.status = {
+            "mic": "on" if self.mic_ok else ("off" if not self.want_mic else f"error: {self.mic.error}"),
+            "wake_word": self.wake.label if self.wake else "push-to-talk only",
+            "stt": ("deepgram" if self.stt.deepgram.available() else f"whisper {self.cfg.whisper_model}")
+                   if self.stt.available() else "unavailable",
+            "tts": self.speaker.tts.active,
+        }
+        bus.emit("status", {"panel": "voice", **self.status})
+        log.info("voice status: %s", self.status)
+        if self.want_mic and not self.mic_ok:
+            print(f"Microphone unavailable ({self.mic.error}). Use the HUD text box or --text mode.")
+
+        if not self.mic_ok:
+            await stop.wait()
+            await self._shutdown()
+            return
+
+        frames = self.mic.subscribe()
+        try:
+            while not stop.is_set():
+                triggered = await self._wait_for_trigger(frames, stop)
+                if not triggered:
+                    continue
+                async with self._busy:
+                    await self._listen_and_respond(frames)
+        finally:
+            self.mic.unsubscribe(frames)
+            await self._shutdown()
+
+    async def _shutdown(self) -> None:
+        self.mic.stop()
+        if self.ptt:
+            self.ptt.stop()
+        await self.stt.stop()
+        await self.speaker.close()
+
+    async def _wait_for_trigger(self, frames: asyncio.Queue, stop: asyncio.Event) -> bool:
+        """Block until the wake word, the hotkey, or a UI trigger."""
+        self._trigger.clear()
+        if self.wake:
+            self.wake.reset()
+        while not stop.is_set():
+            if self._trigger.is_set():
+                return True
+            try:
+                frame = await asyncio.wait_for(frames.get(), timeout=0.25)
+            except asyncio.TimeoutError:
+                continue
+            if self.mic.muted:
+                continue
+            if self.wake and self.wake.process(frame):
+                log.info("wake word")
+                return True
+        return False
+
+    async def _listen_and_respond(self, frames: asyncio.Queue, preroll: list[np.ndarray] | None = None) -> None:
+        follow_ups = 0
+        while True:
+            if self.mic.muted:
+                return
+            machine.set(State.LISTENING)
+            bus.emit("status", {"panel": "voice", "listening": True})
+            if preroll is None:
+                drain(frames)
+            q, pipe_task = frames, None
+            if preroll:
+                q = asyncio.Queue()
+                for f in preroll:
+                    q.put_nowait(f)
+                pipe_task = asyncio.create_task(_pipe(frames, q, 35.0))
+            try:
+                audio = await record_utterance(q, self.vad, silence_ms=self.cfg.vad_silence_ms,
+                                               start_timeout=self.cfg.follow_up_seconds if follow_ups else 6.0)
+            finally:
+                if pipe_task:
+                    pipe_task.cancel()
+            preroll = None
+            if audio is None:
+                machine.set(State.IDLE)
+                return
+            machine.set(State.THINKING)
+            t0 = time.time()
+            try:
+                text = await self.stt.transcribe(audio)
+            except Exception as e:
+                log.error("STT failed: %s", e)
+                machine.error("speech recognition failed")
+                await self.speaker.speak("I didn't catch that, sir — my speech recognition is having a moment.")
+                await self.speaker.wait_idle(30)
+                machine.set(State.IDLE)
+                return
+            stt_ms = (time.time() - t0) * 1000
+            if not text:
+                machine.set(State.IDLE)
+                return
+            log.info("heard: %s (stt %.0f ms)", text, stt_ms)
+
+            interrupted = await self._converse(text, stt_ms, frames)
+            if interrupted is not None:
+                preroll = interrupted           # Chad talked over BLINK: listen to him now
+                follow_ups = 0
+                continue
+            # Keep listening without the wake word after a question or a read-back.
+            last = (self.agent.conversation.messages[-1:] or [{}])[0].get("content") or ""
+            if (self.agent.pending or last.strip().endswith("?")) and follow_ups < 3 and self.cfg.follow_up_seconds > 0:
+                follow_ups += 1
+                continue
+            machine.set(State.IDLE)
+            return
+
+    async def _converse(self, text: str, stt_ms: float | None,
+                        frames: asyncio.Queue | None = None) -> list[np.ndarray] | None:
+        """Run one agent turn with streaming speech. Returns barge-in audio if interrupted."""
+        self.speaker.first_audio_at = None
+        started = time.time()
+        barge_task = None
+        barge_result: list[np.ndarray] | None = None
+
+        async def speak(sentence: str) -> None:
+            nonlocal barge_task
+            await self.speaker.speak(sentence)
+            if frames is not None and self.cfg.barge_in and barge_task is None:
+                detector = BargeInDetector(self.vad, self.cfg.barge_in_echo_factor)
+                barge_task = asyncio.create_task(watch_for_barge_in(
+                    frames, detector, lambda: self.speaker.speaking, lambda: self.speaker.playback_level))
+                barge_task.add_done_callback(_on_barge)
+
+        def _on_barge(t: asyncio.Task) -> None:
+            nonlocal barge_result
+            if not t.cancelled() and t.result():
+                barge_result = t.result()
+                self.speaker.stop()
+                self.agent.cancel()
+
+        result = await self.agent.handle(text, speak, stt_ms=stt_ms, log_latency=False)
+        await self.speaker.wait_idle(timeout=180)
+        if barge_task and not barge_task.done():
+            barge_task.cancel()
+        first_audio_ms = (self.speaker.first_audio_at - started) * 1000 if self.speaker.first_audio_at else None
+        stt_part = stt_ms or 0
+        log.info("latency: stt %.0f ms, first token %s ms, first audio %s ms (after end of speech: %s ms)",
+                 stt_part, _fmt(result.first_token_ms), _fmt(first_audio_ms),
+                 _fmt((first_audio_ms or 0) + stt_part if first_audio_ms else None))
+        try:
+            self.agent.tracker.log_latency(result.provider or "local", stt_ms, result.first_token_ms,
+                                           (first_audio_ms + stt_part) if first_audio_ms else None,
+                                           result.total_ms, text + " [voice]")
+        except Exception:
+            pass
+        bus.emit("status", {"panel": "latency", "stt_ms": stt_ms, "first_audio_ms": first_audio_ms,
+                            "provider": result.provider})
+        if barge_result is None:
+            machine.set(State.IDLE)
+        return barge_result
+
+
+async def _pipe(src: asyncio.Queue, dst: asyncio.Queue, seconds: float) -> None:
+    """Copy live mic frames into a private queue for a while (used after barge-in)."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        try:
+            dst.put_nowait(await asyncio.wait_for(src.get(), 0.5))
+        except (asyncio.TimeoutError, asyncio.QueueFull):
+            continue
+
+
+def _fmt(v: float | None) -> str:
+    return f"{v:.0f}" if v is not None else "-"
