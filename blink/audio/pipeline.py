@@ -24,7 +24,7 @@ from blink.audio.mic import MicStream
 from blink.audio.stt import STT
 from blink.audio.tts import Speaker, TTS
 from blink.audio.vad import VAD, drain, record_utterance
-from blink.audio.wakeword import PushToTalk, load_wake_word
+from blink.audio.wakeword import PushToTalk, WhisperWakeWord, load_wake_word
 from blink.config import Settings, settings as default_settings
 from blink.events import bus
 from blink.speech_text import SentenceSplitter, clean_for_speech
@@ -90,6 +90,10 @@ class VoicePipeline:
             await self.stt.start()
             if self.want_wake:
                 self.wake = await asyncio.to_thread(load_wake_word, self.cfg)
+                if isinstance(self.wake, WhisperWakeWord) and not self.stt.whisper.available():
+                    log.warning("wake word %r needs whisper.cpp (%s) — push-to-talk only",
+                                self.wake.label, self.stt.whisper.problem())
+                    self.wake = None
             self.ptt = PushToTalk(self.cfg.push_to_talk_hotkey, self.trigger_listen)
             if not self.ptt.start(loop):
                 log.info("terminal push-to-talk unavailable: %s", self.ptt.error)
@@ -113,11 +117,17 @@ class VoicePipeline:
         frames = self.mic.subscribe()
         try:
             while not stop.is_set():
-                triggered = await self._wait_for_trigger(frames, stop)
-                if not triggered:
+                trigger = await self._wait_for_trigger(frames, stop)
+                if trigger is None:
                     continue
+                kind, text, stt_ms = trigger
                 async with self._busy:
-                    await self._listen_and_respond(frames)
+                    if kind == "whisper":
+                        # Whatever followed "Blink" is either the request itself, or still in the queue.
+                        await self._listen_and_respond(frames, preroll=[], first_text=text or None,
+                                                       first_stt_ms=stt_ms)
+                    else:
+                        await self._listen_and_respond(frames)
         finally:
             self.mic.unsubscribe(frames)
             await self._shutdown()
@@ -129,14 +139,22 @@ class VoicePipeline:
         await self.stt.stop()
         await self.speaker.close()
 
-    async def _wait_for_trigger(self, frames: asyncio.Queue, stop: asyncio.Event) -> bool:
-        """Block until the wake word, the hotkey, or a UI trigger."""
+    async def _wait_for_trigger(self, frames: asyncio.Queue,
+                                stop: asyncio.Event) -> tuple[str, str, float | None] | None:
+        """
+        Block until the wake word, the hotkey, or a UI trigger.
+        Returns (kind, request_text, stt_ms): kind is "ptt", "wake" or "whisper"; request_text is
+        what followed the wake word in the same breath (whisper engine only), else "".
+        """
         self._trigger.clear()
         if self.wake:
             self.wake.reset()
+        if isinstance(self.wake, WhisperWakeWord):
+            return await self._wait_for_spoken_name(frames, stop)
         while not stop.is_set():
             if self._trigger.is_set():
-                return True
+                log.info("push-to-talk")
+                return ("ptt", "", None)
             try:
                 frame = await asyncio.wait_for(frames.get(), timeout=0.25)
             except asyncio.TimeoutError:
@@ -144,14 +162,63 @@ class VoicePipeline:
             if self.mic.muted:
                 continue
             if self.wake and self.wake.process(frame):
-                log.info("wake word")
-                return True
-        return False
+                log.info("wake word (%s)", self.wake.label)
+                return ("wake", "", None)
+        return None
 
-    async def _listen_and_respond(self, frames: asyncio.Queue, preroll: list[np.ndarray] | None = None) -> None:
+    async def _wait_for_spoken_name(self, frames: asyncio.Queue,
+                                    stop: asyncio.Event) -> tuple[str, str, float | None] | None:
+        """Whisper wake word: transcribe each short burst of speech locally, fire if it starts with the name."""
+        wake: WhisperWakeWord = self.wake
+        while not stop.is_set():
+            if self._trigger.is_set():
+                log.info("push-to-talk")
+                return ("ptt", "", None)
+            audio = await record_utterance(frames, self.vad, silence_ms=self.cfg.vad_silence_ms,
+                                           start_timeout=0.5, max_seconds=wake.MAX_SECONDS)
+            if self._trigger.is_set():
+                log.info("push-to-talk")
+                return ("ptt", "", None)
+            if audio is None or self.mic.muted or self.speaker.speaking:
+                continue        # silence, or BLINK hearing its own voice from the speakers
+            if len(audio) / 16000 >= wake.MAX_SECONDS - 0.1:
+                continue        # long talk in the room, not a command
+            t0 = time.time()
+            try:
+                text = await self.stt.whisper.transcribe(wake.pad(audio), prompt=wake.prompt, track=False)
+            except Exception as e:
+                log.warning("wake-word transcription failed: %s", e)
+                await asyncio.sleep(1.0)
+                continue
+            stt_ms = (time.time() - t0) * 1000
+            hit, request = wake.match(text)
+            if not hit:
+                log.debug("overheard (no wake word): %r", text)
+                continue
+            log.info("wake word (%s)%s", wake.label, f" + request ({stt_ms:.0f} ms)" if request else "")
+            return ("whisper", request, stt_ms)
+        return None
+
+    async def _listen_and_respond(self, frames: asyncio.Queue, preroll: list[np.ndarray] | None = None,
+                                  first_text: str | None = None, first_stt_ms: float | None = None) -> None:
         follow_ups = 0
         while True:
             if self.mic.muted:
+                return
+            if first_text:
+                # "Blink, what time is it?" — the request came with the wake word; no second listen.
+                text, stt_ms, first_text = first_text, first_stt_ms, None
+                machine.set(State.THINKING)
+                log.info("heard: %s (with wake word)", text)
+                interrupted = await self._converse(text, stt_ms, frames)
+                if interrupted is not None:
+                    preroll = interrupted
+                    continue
+                preroll = None      # drop our own reply from the queue before a follow-up listen
+                if self._wants_follow_up(follow_ups):
+                    follow_ups += 1
+                    continue
+                machine.set(State.IDLE)
                 return
             machine.set(State.LISTENING)
             bus.emit("status", {"panel": "voice", "listening": True})
@@ -171,6 +238,8 @@ class VoicePipeline:
                     pipe_task.cancel()
             preroll = None
             if audio is None:
+                if not follow_ups:
+                    log.info("listened but heard no speech")
                 machine.set(State.IDLE)
                 return
             machine.set(State.THINKING)
@@ -186,6 +255,7 @@ class VoicePipeline:
                 return
             stt_ms = (time.time() - t0) * 1000
             if not text:
+                log.info("speech recognised as blank/noise (%.1f s of audio)", len(audio) / 16000)
                 machine.set(State.IDLE)
                 return
             log.info("heard: %s (stt %.0f ms)", text, stt_ms)
@@ -196,12 +266,16 @@ class VoicePipeline:
                 follow_ups = 0
                 continue
             # Keep listening without the wake word after a question or a read-back.
-            last = (self.agent.conversation.messages[-1:] or [{}])[0].get("content") or ""
-            if (self.agent.pending or last.strip().endswith("?")) and follow_ups < 3 and self.cfg.follow_up_seconds > 0:
+            if self._wants_follow_up(follow_ups):
                 follow_ups += 1
                 continue
             machine.set(State.IDLE)
             return
+
+    def _wants_follow_up(self, follow_ups: int) -> bool:
+        last = (self.agent.conversation.messages[-1:] or [{}])[0].get("content") or ""
+        return bool((self.agent.pending or last.strip().endswith("?")) and follow_ups < 3
+                    and self.cfg.follow_up_seconds > 0)
 
     async def _converse(self, text: str, stt_ms: float | None,
                         frames: asyncio.Queue | None = None) -> list[np.ndarray] | None:

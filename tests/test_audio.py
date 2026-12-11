@@ -1,5 +1,6 @@
 """Voice pipeline pieces, tested with synthetic audio — no microphone or speakers needed."""
 import asyncio
+import dataclasses
 import threading
 
 import numpy as np
@@ -153,3 +154,49 @@ def test_paid_tts_off_without_budget(cfg):
     import dataclasses
     el = tts_mod.ElevenLabsTTS(dataclasses.replace(cfg, elevenlabs_api_key="k", elevenlabs_voice_id="v"))
     assert not el.available()
+
+
+# ----------------------------------------------------------------------------- "Blink" wake word (whisper)
+from blink.audio.mic import MicStream  # noqa: E402
+from blink.audio.wakeword import WhisperWakeWord, load_wake_word  # noqa: E402
+
+
+@pytest.mark.parametrize("heard, request_text", [
+    ("Blink.", ""),
+    ("Blink!", ""),
+    ("Blink. What time is it?", "What time is it?"),
+    ("Hey Blink, what's the weather?", "What's the weather?"),
+    ("Hey, Blink. What's the weather?", "What's the weather?"),
+    ("OK Blink open mail", "Open mail"),
+    ("bling, open safari", "Open safari"),   # common whisper spelling
+])
+def test_whisper_wake_word_hears_name_first(cfg, heard, request_text):
+    assert WhisperWakeWord(cfg).match(heard) == (True, request_text)
+
+
+@pytest.mark.parametrize("heard", [
+    "Don't blink or you'll miss it.", "I need a blank sheet of paper.", "Link the file to the drive.",
+    "What time is it?", "hey", "",
+])
+def test_whisper_wake_word_ignores_other_speech(cfg, heard):
+    assert WhisperWakeWord(cfg).match(heard) == (False, "")
+
+
+def test_wake_engine_choice(cfg):
+    assert isinstance(load_wake_word(dataclasses.replace(cfg, wake_engine="whisper")), WhisperWakeWord)
+    custom = WhisperWakeWord(dataclasses.replace(cfg, wake_phrase="hey computer"))
+    assert custom.match("Hey computer, lights on.") == (True, "Lights on.")
+    assert custom.match("Computer, lights on.") == (False, "")
+
+
+def test_mic_warns_once_on_digital_silence():
+    bus = EventBus()
+    alerts = []
+    bus.on("alert", lambda _ev, d: alerts.append(d))
+    mic = MicStream(bus)
+    zero = np.zeros(FRAME_SAMPLES, dtype=np.int16)
+    for _ in range(250):
+        mic._check_silent(zero)
+    assert len(alerts) == 1 and "Microphone" in alerts[0]["text"]
+    mic._check_silent(np.ones(FRAME_SAMPLES, dtype=np.int16))
+    assert not mic._warned_silent

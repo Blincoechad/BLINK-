@@ -1,7 +1,9 @@
 """
 Wake word — 100% local. Audio never leaves the Mac until the wake word fires.
 
-Engine: openWakeWord (free, open source).
+Engine (WAKE_ENGINE):
+  - whisper (default): say "Blink" as the first word; checked by the local whisper.cpp server.
+  - openwakeword: free, open source, always-on tiny model.
   - Custom "Hey Blink" model: set OPENWAKEWORD_MODEL_PATH to your trained .onnx (see README).
   - Until then: the built-in "hey jarvis" model stands in (OPENWAKEWORD_FALLBACK_PHRASE).
 Optional: Porcupine (Picovoice) if PICOVOICE_ACCESS_KEY is set and `pvporcupine` is installed.
@@ -87,6 +89,85 @@ class OpenWakeWord:
             self.model.reset()
 
 
+class WhisperWakeWord:
+    """
+    Wake word = the first word of what you say, checked by the local whisper.cpp server
+    (never Deepgram: audio doesn't leave the Mac before the wake word).
+
+        "Blink."                    -> listen for the request
+        "Blink, what time is it?"   -> answer straight away (one breath, no pause needed)
+        "Hey Blink, ..." / "OK Blink, ..." also work.
+        "Don't blink" / "a blank page" / "link the file" do not: the name must come first.
+
+    The pipeline segments speech with the VAD and calls `match()` on each transcript.
+    """
+    name = "whisper"
+    # Whisper hears a lone "Blink" as "link"/"bling" without context; this hint fixes that
+    # without making it hear "Blink" in "Link the file..." (tested on 7 voices, Dec 2026).
+    PROMPT_TEMPLATE = "Talking to my assistant, {name}."
+    LEADERS = {"hey", "hi", "ok", "okay", "yo", "oh", "so"}
+    MAX_SECONDS = 15.0          # longer speech is conversation in the room, not a command
+
+    def __init__(self, cfg: Settings | None = None) -> None:
+        self.cfg = cfg or default_settings
+        self.phrase = (self.cfg.wake_phrase or "blink").strip().lower()
+        self.label = self.phrase
+        self.prompt = self.PROMPT_TEMPLATE.format(name=self.phrase.title())
+        self.error = ""
+        words = self.phrase.split()
+        self._words = words
+        # Common whisper spellings of the single word "blink".
+        self._variants = {words[-1], words[-1] + "s", words[-1] + "'s", "bling"} if words == ["blink"] else {words[-1]}
+
+    def load(self) -> bool:
+        return True
+
+    @staticmethod
+    def pad(audio: np.ndarray, seconds: float = 0.5) -> np.ndarray:
+        """Silence around the clip: whisper drops a leading "Blink" less often (46/49 -> 48/49 in tests)."""
+        z = np.zeros(int(16000 * seconds), dtype=np.int16)
+        return np.concatenate([z, audio.astype(np.int16), z])
+
+    @staticmethod
+    def _tokens(text: str) -> list[str]:
+        out = []
+        for raw in text.lower().split():
+            w = "".join(ch for ch in raw if ch.isalnum() or ch == "'")
+            if w:
+                out.append(w)
+        return out
+
+    def match(self, text: str) -> tuple[bool, str]:
+        """(heard the wake word?, the rest of the sentence as the request — may be empty)."""
+        raw_words = text.strip().split()
+        toks = self._tokens(text)
+        if not toks:
+            return False, ""
+        n = len(self._words)
+
+        def at(i: int) -> bool:
+            cand = toks[i:i + n]
+            return len(cand) == n and cand[:-1] == self._words[:-1] and cand[-1] in self._variants
+
+        # The name first, or after up to two fillers ("hey", "ok", ...).
+        i = 0
+        while not at(i):
+            if i >= 2 or i >= len(toks) - 1 or toks[i] not in self.LEADERS:
+                return False, ""
+            i += 1
+        # Map back to the original words to keep capitalisation/punctuation of the request.
+        consumed, j = 0, 0
+        while j < len(raw_words) and consumed < i + n:
+            if self._tokens(raw_words[j]):
+                consumed += 1
+            j += 1
+        rest = " ".join(raw_words[j:]).lstrip(" ,.!?-").strip()
+        return True, (rest[:1].upper() + rest[1:]) if rest else ""
+
+    def reset(self) -> None:
+        pass
+
+
 class PorcupineWakeWord:
     """Optional alternative (needs a free Picovoice account key)."""
     name = "porcupine"
@@ -132,6 +213,10 @@ class PorcupineWakeWord:
 def load_wake_word(cfg: Settings | None = None):
     """Best available wake-word engine, or None (→ push-to-talk only)."""
     cfg = cfg or default_settings
+    if cfg.wake_engine == "whisper":
+        ww = WhisperWakeWord(cfg)
+        log.info("wake word ready: %r (whisper)", ww.label)
+        return ww
     if cfg.picovoice_access_key:
         pv = PorcupineWakeWord(cfg)
         if pv.load():

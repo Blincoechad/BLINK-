@@ -50,6 +50,8 @@ class MicStream:
         self.muted = False
         self.error: str | None = None
         self._last_level = 0.0
+        self._zero_frames = 0
+        self._warned_silent = False
 
     def subscribe(self, maxsize: int = 200) -> asyncio.Queue:
         q: asyncio.Queue = asyncio.Queue(maxsize=maxsize)
@@ -96,6 +98,7 @@ class MicStream:
             self._loop.call_soon_threadsafe(self._dispatch, frame)
 
     def _dispatch(self, frame: np.ndarray) -> None:
+        self._check_silent(frame)
         for q in list(self._subs):
             if q.full():
                 try:
@@ -108,3 +111,26 @@ class MicStream:
         if now - self._last_level > 0.066:
             self._last_level = now
             self.bus.emit("mic_level", {"level": level_for_ui(rms(frame))})
+
+    def _check_silent(self, frame: np.ndarray) -> None:
+        """
+        macOS without microphone permission still opens the stream but delivers exact zeros,
+        so 'microphone started' alone proves nothing. Warn once after ~3 s of digital silence.
+        """
+        if self.muted:
+            self._zero_frames = 0
+            return
+        if frame.any():
+            if self._warned_silent:
+                log.info("microphone is delivering audio again")
+                self._warned_silent = False
+            self._zero_frames = 0
+            return
+        self._zero_frames += 1
+        if self._zero_frames == 100 and not self._warned_silent:   # 100 x 30 ms
+            self._warned_silent = True
+            msg = ("The microphone is sending pure silence. macOS has probably blocked it: allow the app "
+                   "that runs BLINK (Terminal, iTerm or VS Code) in System Settings → Privacy & Security → "
+                   "Microphone, then restart BLINK.")
+            log.warning(msg)
+            self.bus.emit("alert", {"level": "warn", "text": msg})

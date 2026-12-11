@@ -43,7 +43,8 @@ Start with `./run_blink.sh` unless noted. Tick as you go.
 - [ ] `.venv/bin/python -m blink.audio.tts --compare` → pick your favourite voice, set `PIPER_VOICE` in `.env`
 
 ### Wake word
-- [ ] Say **"Hey Jarvis"** (stand-in until your "Hey Blink" model exists) from across the room → BLINK listens
+- [ ] Say **"Blink"** from across the room → BLINK listens; say **"Blink, what time is it?"** in one breath → BLINK answers
+- [ ] Say "Don't blink" / "a blank page" in conversation → BLINK stays idle
 - [ ] Normal conversation / TV doesn't trigger it (if it does, raise `WAKEWORD_THRESHOLD` to 0.6–0.7)
 - [ ] Activity Monitor: the `Python` process stays under ~10% CPU while idle
 - [ ] After training: set `OPENWAKEWORD_MODEL_PATH`, restart, say **"Hey Blink"**
