@@ -59,7 +59,7 @@ for _ in $(seq 1 80); do
 done
 
 echo "Starting the orb… (right-click it for the menu, ⌥ Space to talk)"
-(cd ui/electron && npx electron . "${ELECTRON_ARGS[@]+"${ELECTRON_ARGS[@]}"}") &
+(cd ui/electron && exec ./node_modules/.bin/electron . "${ELECTRON_ARGS[@]+"${ELECTRON_ARGS[@]}"}") &
 UI_PID=$!
 
 # Exit when either side stops (e.g. "Quit BLINK" from the orb menu).
