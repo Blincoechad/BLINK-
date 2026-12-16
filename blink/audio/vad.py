@@ -1,8 +1,9 @@
 """
 Voice activity detection (webrtcvad) and utterance recording.
 
-record_utterance() waits for Chad to start talking, then stops after ~700 ms of
-silence (VAD_SILENCE_MS) and returns the audio as int16 samples.
+record_utterance() waits for Chad to start talking, then stops after VAD_SILENCE_MS of
+silence (700 ms by default; Chad's .env sets 3000 so pauses don't cut him off) and
+returns the audio as int16 samples.
 """
 from __future__ import annotations
 
@@ -41,10 +42,15 @@ class VAD:
 
 async def record_utterance(frames: asyncio.Queue, vad: VAD, silence_ms: int = 700, start_timeout: float = 6.0,
                            max_seconds: float = 30.0, preroll_ms: int = 300,
-                           min_speech_ms: int = 240) -> np.ndarray | None:
+                           min_speech_ms: int = 240, noise_tolerance: float = 0.0) -> np.ndarray | None:
     """
     Read frames from a mic subscription until the end of an utterance.
     Returns None if nobody spoke before `start_timeout`.
+
+    The utterance ends after `silence_ms` of silence. With noise_tolerance=0 every frame in that
+    stretch must be silent (one noisy frame restarts the count). With e.g. 0.1, the stretch counts
+    as silence when at most 10% of its frames look like speech, so room noise (a fan, a TV in
+    another room) can't keep the recording going; talking again still continues it.
     """
     preroll = collections.deque(maxlen=max(1, preroll_ms // FRAME_MS))
     voiced: list[np.ndarray] = []
@@ -54,6 +60,9 @@ async def record_utterance(frames: asyncio.Queue, vad: VAD, silence_ms: int = 70
     t0 = time.monotonic()
     need_silence = max(1, silence_ms // FRAME_MS)
     need_speech = max(1, min_speech_ms // FRAME_MS)
+    recent: collections.deque[bool] = collections.deque(maxlen=need_silence)   # speech flags, last silence_ms
+    allowed_noise = int(need_silence * max(0.0, min(0.5, noise_tolerance)))
+    ended_by_window = False
 
     while True:
         try:
@@ -73,6 +82,7 @@ async def record_utterance(frames: asyncio.Queue, vad: VAD, silence_ms: int = 70
                 return None
             continue
         voiced.append(frame)
+        recent.append(speech)
         if speech:
             speech_frames += 1
             silence_frames = 0
@@ -80,12 +90,24 @@ async def record_utterance(frames: asyncio.Queue, vad: VAD, silence_ms: int = 70
             silence_frames += 1
         if silence_frames >= need_silence or elapsed > max_seconds:
             break
+        if allowed_noise and len(recent) == need_silence and sum(recent) <= allowed_noise:
+            ended_by_window = True
+            break
     if speech_frames < need_speech:
         return None   # a cough or a click, not speech
     audio = np.concatenate(voiced)
     # Trim the trailing silence (keep a little for whisper).
-    trim = max(0, silence_frames - 5) * (SAMPLE_RATE * FRAME_MS // 1000)
+    tail = _quiet_tail(list(recent)) if ended_by_window else silence_frames
+    trim = max(0, tail - 5) * (SAMPLE_RATE * FRAME_MS // 1000)
     return audio[: len(audio) - trim] if trim else audio
+
+
+def _quiet_tail(flags: list[bool]) -> int:
+    """Frames after the last real speech (two speech frames in a row; a lone blip is noise)."""
+    for i in range(len(flags) - 1, 0, -1):
+        if flags[i] and flags[i - 1]:
+            return len(flags) - 1 - i
+    return len(flags)
 
 
 def drain(q: asyncio.Queue) -> None:

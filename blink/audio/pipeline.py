@@ -185,7 +185,8 @@ class VoicePipeline:
                 trace.mark("wake", kind="ptt")
                 return ("ptt", "", None)
             audio = await record_utterance(frames, self.vad, silence_ms=self.cfg.vad_silence_ms,
-                                           start_timeout=0.5, max_seconds=wake.MAX_SECONDS)
+                                           start_timeout=0.5, max_seconds=wake.MAX_SECONDS,
+                                           noise_tolerance=self.cfg.vad_noise_tolerance)
             if self._trigger.is_set():
                 log.info("push-to-talk")
                 trace.begin("voice")
@@ -211,11 +212,13 @@ class VoicePipeline:
             if not hit:
                 log.debug("overheard (no wake word): %r", text)
                 continue
-            # Timings count from end of speech (when the recorder stopped), like the latency log.
+            # Timings count from when he stopped talking: the recorder stops VAD_SILENCE_MS later.
+            speech_end = t0 - self.cfg.vad_silence_ms / 1000
             t = trace.begin("voice")
             if t is not None:
-                t.started = t0
-            trace.mark("end_of_speech", at=t0)
+                t.started = speech_end
+            trace.mark("end_of_speech", at=speech_end)
+            trace.mark("recorder_stop", at=t0, silence_ms=self.cfg.vad_silence_ms)
             trace.mark("wake", kind="whisper", raw=text, audio_s=round(len(audio) / 16000, 2),
                        stt_ms=round(stt_ms), request=request, clip=clip)
             log.info("wake word (%s)%s", wake.label, f" + request ({stt_ms:.0f} ms)" if request else "")
@@ -258,6 +261,7 @@ class VoicePipeline:
                 pipe_task = asyncio.create_task(_pipe(frames, q, 35.0))
             try:
                 audio = await record_utterance(q, self.vad, silence_ms=self.cfg.vad_silence_ms,
+                                               noise_tolerance=self.cfg.vad_noise_tolerance,
                                                start_timeout=self.cfg.follow_up_seconds if follow_ups else 6.0)
             finally:
                 if pipe_task:
@@ -272,7 +276,9 @@ class VoicePipeline:
                     _drop_trace()       # a quiet follow-up window isn't a turn
                 machine.set(State.IDLE)
                 return
-            trace.mark("end_of_speech")
+            stopped = time.time()
+            trace.mark("end_of_speech", at=stopped - self.cfg.vad_silence_ms / 1000)
+            trace.mark("recorder_stop", at=stopped, silence_ms=self.cfg.vad_silence_ms)
             trace.mark("audio", audio_s=round(len(audio) / 16000, 2), clip=self.clips.save(audio, "request"))
             machine.set(State.THINKING)
             t0 = time.time()

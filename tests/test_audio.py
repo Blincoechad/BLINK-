@@ -213,3 +213,49 @@ def test_wake_ignores_blinks_own_voice(cfg):
     assert vp._overlaps_own_voice(clip)
     vp.speaker.last_audio_end = time.monotonic() - 10.0            # long before the clip
     assert not vp._overlaps_own_voice(clip)
+
+
+# ---- 3 s pause wait + room-noise tolerance (VAD_SILENCE_MS=3000, VAD_NOISE_TOLERANCE=0.1)
+async def _record(frames, **kw):
+    from blink.audio.vad import record_utterance
+    q = asyncio.Queue()
+    for f in frames:
+        q.put_nowait(f)
+    return await record_utterance(q, EnergyVAD(), start_timeout=1.0, **kw)
+
+
+async def test_pause_shorter_than_the_wait_keeps_one_utterance():
+    # "open my ... (2 s pause) ... website folder": with a 3 s wait it is one recording
+    frames = [tone(0.3)] * 30 + [SILENCE] * 66 + [tone(0.3)] * 30 + [SILENCE] * 110
+    audio = await _record(frames, silence_ms=3000, noise_tolerance=0.1)
+    assert audio is not None and len(audio) / 16000 > 3.5        # both halves are in it
+
+
+async def test_short_wait_still_splits_at_a_pause():
+    frames = [tone(0.3)] * 30 + [SILENCE] * 66 + [tone(0.3)] * 30 + [SILENCE] * 30
+    audio = await _record(frames, silence_ms=700)
+    assert audio is not None and len(audio) / 16000 < 1.6        # only the first half
+
+
+async def test_room_noise_does_not_keep_the_recording_open():
+    # 1 s of speech, then "silence" with a noise blip every 12 frames (a fan / TV)
+    noisy = ([SILENCE] * 11 + [tone(0.3)]) * 40
+    audio = await _record([tone(0.3)] * 33 + noisy, silence_ms=3000, noise_tolerance=0.1, max_seconds=15)
+    assert audio is not None and len(audio) / 16000 < 2.0        # ended ~3 s after speech, trimmed
+
+
+async def test_without_tolerance_noise_runs_to_the_limit():
+    noisy = ([SILENCE] * 11 + [tone(0.3)]) * 40
+    audio = await _record([tone(0.3)] * 33 + noisy, silence_ms=3000, noise_tolerance=0.0, max_seconds=6)
+    assert audio is not None and len(audio) / 16000 > 5.5        # the old behaviour, kept when tolerance=0
+
+
+async def test_talking_again_inside_the_window_continues():
+    # a pause with real speech resuming at 2.5 s must not be treated as silence
+    frames = [tone(0.3)] * 30 + [SILENCE] * 83 + [tone(0.3)] * 20 + [SILENCE] * 110
+    audio = await _record(frames, silence_ms=3000, noise_tolerance=0.1)
+    assert audio is not None and len(audio) / 16000 > 4.0
+
+
+def test_noise_tolerance_setting_defaults_on(cfg):
+    assert cfg.vad_noise_tolerance == 0.1
