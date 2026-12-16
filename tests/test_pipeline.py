@@ -47,7 +47,7 @@ async def test_voice_turn_writes_one_trace_line(cfg, tracker, reg, speaker, tmp_
     from blink import trace
     path = tmp_path / "turns.jsonl"
     trace.configure(path, enabled=True)
-    trace._current = None
+    trace.reset()
     try:
         agent, _, _ = make_agent(cfg, tracker, reg, [text_turn("It's sunny, sir.")])
         p = VoicePipeline(agent, mic=False, cfg=cfg)
@@ -70,5 +70,5 @@ async def test_voice_turn_writes_one_trace_line(cfg, tracker, reg, speaker, tmp_
         assert next(s for s in row["stages"] if s["stage"] == "audio")["audio_s"] > 0.5
     finally:
         trace.configure(None, enabled=True)
-        trace._current = None
+        trace.reset()
         await speaker.close()

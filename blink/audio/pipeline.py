@@ -387,7 +387,7 @@ async def _pipe(src: asyncio.Queue, dst: asyncio.Queue, seconds: float) -> None:
 
 def _drop_trace() -> None:
     """A follow-up window that heard nothing isn't a turn: discard it without writing."""
-    trace._current = None
+    trace.reset()
 
 
 def _fmt(v: float | None) -> str:

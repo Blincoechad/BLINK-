@@ -58,14 +58,13 @@ class Tail:
     def new(self) -> list[dict]:
         if not self.path.exists():
             return []
-        with open(self.path) as f:
+        with open(self.path, "rb") as f:
             f.seek(self.pos)
             data = f.read()
-            # only consume complete lines
-            cut = data.rfind("\n") + 1
-            self.pos += len(data[:cut].encode())
+        cut = data.rfind(b"\n") + 1           # only consume complete lines
+        self.pos += cut
         rows = []
-        for line in data[:cut].splitlines():
+        for line in data[:cut].decode(errors="replace").splitlines():
             try:
                 rows.append(json.loads(line))
             except ValueError:

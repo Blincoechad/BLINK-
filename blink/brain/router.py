@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from typing import AsyncIterator
 
 from blink.brain.anthropic_api import AnthropicAPIProvider
@@ -54,6 +55,11 @@ COMPLEX_PATTERNS = re.compile(
 )
 
 ROUTES = ("fast", "private", "dev", "complex")
+
+# After a provider fails, skip it for this long while another one can answer, so a stalled brain
+# doesn't cost a timeout (and a spoken "switching" notice) on every tool round of the same request.
+FAIL_COOLDOWN_S = 60
+QUOTA_COOLDOWN_S = 300
 
 
 def classify(text: str) -> str:
@@ -90,6 +96,7 @@ class BrainRouter:
         self._warned: set[str] = set()
         self.last_provider: str | None = None
         self.current_provider: str | None = None     # the one streaming right now (for the turn trace)
+        self._cooling: dict[str, float] = {}         # provider -> time it may be tried first again
 
     @property
     def tracker(self) -> CostTracker:
@@ -127,10 +134,14 @@ class BrainRouter:
                      route: str = "fast", fast_model: bool = False) -> AsyncIterator[BrainEvent]:
         tried: list[str] = []
         last_error: Exception | None = None
-        for name in self.order(route):
+        candidates = [n for n in self.order(route) if self.providers[n].available()]
+        now = time.monotonic()
+        fresh = [n for n in candidates if self._cooling.get(n, 0) <= now]
+        if fresh and fresh != candidates:
+            log.info("skipping %s (failed recently)", [n for n in candidates if n not in fresh])
+            candidates = fresh
+        for name in candidates:
             provider = self.providers[name]
-            if not provider.available():
-                continue
             if tried:
                 yield BrainEvent("notice", text=self._fallback_line(tried[-1], name, last_error))
             tried.append(name)
@@ -143,6 +154,7 @@ class BrainRouter:
                         yielded_text = True
                     yield ev
                 self.last_provider = name
+                self._cooling.pop(name, None)
                 warn = self._quota_warning(name)
                 if warn:
                     yield BrainEvent("notice", text=warn)
@@ -150,6 +162,8 @@ class BrainRouter:
             except (QuotaExceeded, ProviderUnavailable, ProviderError) as e:
                 log.warning("provider %s failed: %s", name, e)
                 last_error = e
+                self._cooling[name] = time.monotonic() + (QUOTA_COOLDOWN_S if isinstance(e, QuotaExceeded)
+                                                          else FAIL_COOLDOWN_S)
                 if yielded_text:
                     # Can't cleanly restart half-way through a spoken reply.
                     yield BrainEvent("text", text=" My apologies, sir, I lost my train of thought.")

@@ -14,10 +14,10 @@ from tests.test_audio import speaker  # noqa: F401  (fixture)
 def turns_file(tmp_path):
     path = tmp_path / "turns.jsonl"
     trace.configure(path, enabled=True)
-    trace._current = None
+    trace.reset()
     yield path
     trace.configure(None, enabled=True)
-    trace._current = None
+    trace.reset()
 
 
 def rows(path):
@@ -141,3 +141,21 @@ async def test_first_token_names_the_provider_that_is_answering(cfg, tracker, re
     [row] = rows(turns_file)
     first = next(s for s in row["stages"] if s["stage"] == "first_token")
     assert first["provider"] == "claude_code" and row["provider"] == "claude_code"
+
+
+async def test_concurrent_turns_keep_separate_traces(turns_file):
+    """A HUD-typed turn and a spoken one running at the same time don't mix their stages."""
+    import asyncio
+
+    async def turn(source, stage_name):
+        trace.begin(source)
+        for _ in range(3):
+            trace.mark(stage_name)
+            await asyncio.sleep(0.01)
+        trace.end()
+
+    await asyncio.gather(turn("hud_text", "typed"), turn("voice", "spoken"))
+    by_source = {r["source"]: r for r in rows(turns_file)}
+    assert {s["stage"] for s in by_source["hud_text"]["stages"]} == {"typed"}
+    assert {s["stage"] for s in by_source["voice"]["stages"]} == {"spoken"}
+    assert not any(r.get("incomplete") for r in by_source.values())

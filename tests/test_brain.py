@@ -263,3 +263,43 @@ async def test_claude_code_gives_up_fast_when_it_never_starts(cfg, tracker, tmp_
     with pytest.raises(ProviderError, match="before it started"):
         await collect(ClaudeCodeProvider(c, tracker).stream("s", [{"role": "user", "content": "x"}]))
     assert time.time() - t0 < 8
+
+
+async def test_failed_brain_is_skipped_on_the_next_round(cfg, tracker, monkeypatch):
+    """A stalled Claude Code costs one timeout per request, not one per tool round."""
+    from blink.brain import router as router_mod
+    from blink.brain.base import ProviderError
+    cc = ScriptedProvider("claude_code", [ProviderError("timed out before it started answering"), text_turn("Back.")])
+    groq = ScriptedProvider("groq", [text_turn("Round one."), text_turn("Round two.")])
+    r = BrainRouter(dataclasses.replace(cfg, brain="claude_first"), tracker, providers={"groq": groq, "claude_code": cc})
+    first = await collect(r.stream("s", [{"role": "user", "content": "hi"}]))
+    assert any(e.type == "notice" for e in first)
+    second = await collect(r.stream("s", [{"role": "user", "content": "hi"}]))
+    assert not any(e.type == "notice" for e in second)          # no repeated "switching" line
+    assert len(cc.calls) == 1 and r.last_provider == "groq"
+    # after the cool-down Claude is tried first again
+    monkeypatch.setattr(router_mod.time, "monotonic", lambda: 10**9)
+    await collect(r.stream("s", [{"role": "user", "content": "hi"}]))
+    assert len(cc.calls) == 2 and r.last_provider == "claude_code"
+
+
+async def test_cooling_brain_is_still_used_if_it_is_the_only_one(cfg, tracker):
+    from blink.brain.base import ProviderError
+    cc = ScriptedProvider("claude_code", [ProviderError("blip"), text_turn("Fine now.")])
+    r = BrainRouter(dataclasses.replace(cfg, brain="claude_first"), tracker, providers={"claude_code": cc})
+    with pytest.raises(ProviderUnavailable):
+        await collect(r.stream("s", [{"role": "user", "content": "x"}]))
+    await collect(r.stream("s", [{"role": "user", "content": "x"}]))
+    assert r.last_provider == "claude_code"
+
+
+async def test_private_turn_never_falls_to_groq_even_when_claude_cools(cfg, tracker):
+    from blink.brain.base import ProviderError
+    cc = ScriptedProvider("claude_code", [ProviderError("down"), ProviderError("down")])
+    groq = ScriptedProvider("groq", [text_turn("leak")])
+    r = BrainRouter(dataclasses.replace(cfg, brain="claude_first"), tracker, providers={"groq": groq, "claude_code": cc})
+    with pytest.raises(ProviderUnavailable):
+        await collect(r.stream("s", [{"role": "user", "content": "x"}], route="private"))
+    with pytest.raises(ProviderUnavailable):
+        await collect(r.stream("s", [{"role": "user", "content": "x"}], route="private"))
+    assert groq.calls == []

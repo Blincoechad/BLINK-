@@ -18,6 +18,7 @@ All calls are no-ops when no turn is active or TURN_TRACE=0, so callers never ne
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import threading
@@ -55,7 +56,8 @@ class TurnTrace:
 
 
 _lock = threading.Lock()
-_current: TurnTrace | None = None
+# One active turn per asyncio task: a HUD-typed turn and a spoken one can't mix their stages.
+_current_var: contextvars.ContextVar[TurnTrace | None] = contextvars.ContextVar("blink_turn", default=None)
 _enabled = True
 _path: Path | None = None
 
@@ -67,34 +69,41 @@ def configure(path: Path, enabled: bool = True) -> None:
 
 def begin(source: str) -> TurnTrace | None:
     """Start a new turn (an unfinished previous one is written first, marked incomplete)."""
-    global _current
     if not _enabled:
         return None
-    if _current is not None:
-        _current.set(incomplete=True)
+    if _current_var.get() is not None:
+        _current_var.get().set(incomplete=True)
         end()
-    _current = TurnTrace(source)
-    return _current
+    t = TurnTrace(source)
+    _current_var.set(t)
+    return t
 
 
 def current() -> TurnTrace | None:
-    return _current
+    return _current_var.get()
+
+
+def reset() -> None:
+    """Drop the active turn without writing it (e.g. a follow-up window that heard nothing)."""
+    _current_var.set(None)
 
 
 def mark(stage: str, at: float | None = None, **data: Any) -> None:
-    if _current is not None:
-        _current.mark(stage, at=at, **data)
+    t = _current_var.get()
+    if t is not None:
+        t.mark(stage, at=at, **data)
 
 
 def set(**data: Any) -> None:  # noqa: A001 - mirrors TurnTrace.set
-    if _current is not None:
-        _current.set(**data)
+    t = _current_var.get()
+    if t is not None:
+        t.set(**data)
 
 
 def end() -> dict[str, Any] | None:
     """Finish the active turn and append it to turns.jsonl. Returns what was written."""
-    global _current
-    t, _current = _current, None
+    t = _current_var.get()
+    _current_var.set(None)
     if t is None:
         return None
     t.set(total_ms=round((time.time() - t.started) * 1000))

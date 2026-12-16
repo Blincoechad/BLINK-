@@ -109,3 +109,20 @@ def test_clip_saver_only_records_while_flag_exists(tmp_path):
     assert name and (tmp_path / name).exists()
     assert '"hit": true' in (tmp_path / "bursts.jsonl").read_text()
     assert ClipSaver(None).save(audio, "wake") is None
+
+
+def test_log_tail_handles_non_ascii_and_partial_lines(tmp_path):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("vc_script", "scripts/voice_check.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    path = tmp_path / "turns.jsonl"
+    path.write_text('{"a": "old"}\n')
+    tail = mod.Tail(path)
+    with open(path, "a") as f:
+        f.write('{"reply": "It\u2019s 3 \u00b0C, sir \u2014 caf\u00e9"}\n{"partial": ')
+    assert tail.new() == [{"reply": "It\u2019s 3 \u00b0C, sir \u2014 caf\u00e9"}]
+    with open(path, "a") as f:
+        f.write('1}\n')
+    assert tail.new() == [{"partial": 1}]
+    assert tail.new() == []
