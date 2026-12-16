@@ -105,6 +105,8 @@ class Settings:
     vad_aggressiveness: int = field(default_factory=lambda: _int("VAD_AGGRESSIVENESS", 2))
     # Share of "speech" frames still counted as silence at the end of an utterance (room noise). 0 = off.
     vad_noise_tolerance: float = field(default_factory=lambda: _float("VAD_NOISE_TOLERANCE", 0.1))
+    # In the pause after he speaks, ignore sound quieter than this fraction of his voice. 0 = off.
+    vad_pause_voice_ratio: float = field(default_factory=lambda: _float("VAD_PAUSE_VOICE_RATIO", 0.4))
     barge_in: bool = field(default_factory=lambda: _str("BARGE_IN", "on").lower() in ("1", "on", "true", "yes"))
     barge_in_echo_factor: float = field(default_factory=lambda: _float("BARGE_IN_ECHO_FACTOR", 2.5))
     follow_up_seconds: float = field(default_factory=lambda: _float("FOLLOW_UP_SECONDS", 5.0))

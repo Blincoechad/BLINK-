@@ -259,3 +259,36 @@ async def test_talking_again_inside_the_window_continues():
 
 def test_noise_tolerance_setting_defaults_on(cfg):
     assert cfg.vad_noise_tolerance == 0.1
+
+
+# ---- background sound is ignored during the pause (VAD_PAUSE_VOICE_RATIO=0.4)
+BACKGROUND = 0.09          # a TV/music level the energy VAD calls "speech" (threshold 0.05)
+
+
+async def test_background_sound_in_the_pause_is_ignored():
+    frames = [tone(0.4)] * 40 + [tone(BACKGROUND)] * 300            # 1.2 s voice, then 9 s of TV
+    audio = await _record(frames, silence_ms=3000, noise_tolerance=0.1, pause_voice_ratio=0.4, max_seconds=15)
+    assert audio is not None and len(audio) / 16000 < 2.0          # ended 3 s after he stopped
+
+
+async def test_background_sound_keeps_it_open_when_the_setting_is_off():
+    frames = [tone(0.4)] * 40 + [tone(BACKGROUND)] * 300
+    audio = await _record(frames, silence_ms=3000, noise_tolerance=0.1, pause_voice_ratio=0.0, max_seconds=6)
+    assert audio is not None and len(audio) / 16000 > 5.5
+
+
+async def test_his_voice_after_a_pause_over_background_still_continues():
+    # voice, 2 s of TV only, voice again (a bit quieter), then TV
+    frames = ([tone(0.4)] * 40 + [tone(BACKGROUND)] * 66 + [tone(0.3)] * 30 + [tone(BACKGROUND)] * 300)
+    audio = await _record(frames, silence_ms=3000, noise_tolerance=0.1, pause_voice_ratio=0.4, max_seconds=15)
+    assert audio is not None and 4.0 < len(audio) / 16000 < 5.0    # both parts kept, TV tail trimmed
+
+
+async def test_background_before_he_speaks_does_not_set_a_low_bar():
+    frames = [tone(BACKGROUND)] * 20 + [tone(0.4)] * 40 + [tone(BACKGROUND)] * 300
+    audio = await _record(frames, silence_ms=3000, noise_tolerance=0.1, pause_voice_ratio=0.4, max_seconds=15)
+    assert audio is not None and len(audio) / 16000 < 2.8
+
+
+def test_pause_voice_ratio_defaults_on(cfg):
+    assert cfg.vad_pause_voice_ratio == 0.4

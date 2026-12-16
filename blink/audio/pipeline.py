@@ -186,7 +186,7 @@ class VoicePipeline:
                 return ("ptt", "", None)
             audio = await record_utterance(frames, self.vad, silence_ms=self.cfg.vad_silence_ms,
                                            start_timeout=0.5, max_seconds=wake.MAX_SECONDS,
-                                           noise_tolerance=self.cfg.vad_noise_tolerance)
+                                           noise_tolerance=self.cfg.vad_noise_tolerance, pause_voice_ratio=self.cfg.vad_pause_voice_ratio)
             if self._trigger.is_set():
                 log.info("push-to-talk")
                 trace.begin("voice")
@@ -261,7 +261,7 @@ class VoicePipeline:
                 pipe_task = asyncio.create_task(_pipe(frames, q, 35.0))
             try:
                 audio = await record_utterance(q, self.vad, silence_ms=self.cfg.vad_silence_ms,
-                                               noise_tolerance=self.cfg.vad_noise_tolerance,
+                                               noise_tolerance=self.cfg.vad_noise_tolerance, pause_voice_ratio=self.cfg.vad_pause_voice_ratio,
                                                start_timeout=self.cfg.follow_up_seconds if follow_ups else 6.0)
             finally:
                 if pipe_task:

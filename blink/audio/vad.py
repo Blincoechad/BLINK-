@@ -42,7 +42,8 @@ class VAD:
 
 async def record_utterance(frames: asyncio.Queue, vad: VAD, silence_ms: int = 700, start_timeout: float = 6.0,
                            max_seconds: float = 30.0, preroll_ms: int = 300,
-                           min_speech_ms: int = 240, noise_tolerance: float = 0.0) -> np.ndarray | None:
+                           min_speech_ms: int = 240, noise_tolerance: float = 0.0,
+                           pause_voice_ratio: float = 0.0) -> np.ndarray | None:
     """
     Read frames from a mic subscription until the end of an utterance.
     Returns None if nobody spoke before `start_timeout`.
@@ -51,6 +52,10 @@ async def record_utterance(frames: asyncio.Queue, vad: VAD, silence_ms: int = 70
     stretch must be silent (one noisy frame restarts the count). With e.g. 0.1, the stretch counts
     as silence when at most 10% of its frames look like speech, so room noise (a fan, a TV in
     another room) can't keep the recording going; talking again still continues it.
+
+    pause_voice_ratio (e.g. 0.4): once he has spoken, a frame only counts as more speech if it is
+    at least that fraction as loud as his voice in this recording (90th percentile level). Quieter
+    background sound during the pause is ignored, so the wait ends on time with a TV or music on.
     """
     preroll = collections.deque(maxlen=max(1, preroll_ms // FRAME_MS))
     voiced: list[np.ndarray] = []
@@ -63,6 +68,7 @@ async def record_utterance(frames: asyncio.Queue, vad: VAD, silence_ms: int = 70
     recent: collections.deque[bool] = collections.deque(maxlen=need_silence)   # speech flags, last silence_ms
     allowed_noise = int(need_silence * max(0.0, min(0.5, noise_tolerance)))
     ended_by_window = False
+    levels: list[float] = []            # loudness of each recorded frame (for pause_voice_ratio)
 
     while True:
         try:
@@ -82,6 +88,12 @@ async def record_utterance(frames: asyncio.Queue, vad: VAD, silence_ms: int = 70
                 return None
             continue
         voiced.append(frame)
+        if pause_voice_ratio > 0:
+            level = rms(frame)
+            levels.append(level)
+            if speech and len(levels) >= 10:          # ~300 ms of his voice to measure it from
+                voice = float(np.percentile(levels, 90))
+                speech = level >= voice * pause_voice_ratio
         recent.append(speech)
         if speech:
             speech_frames += 1
