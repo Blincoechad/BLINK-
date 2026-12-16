@@ -89,6 +89,7 @@ class BrainRouter:
         }
         self._warned: set[str] = set()
         self.last_provider: str | None = None
+        self.current_provider: str | None = None     # the one streaming right now (for the turn trace)
 
     @property
     def tracker(self) -> CostTracker:
@@ -133,6 +134,7 @@ class BrainRouter:
             if tried:
                 yield BrainEvent("notice", text=self._fallback_line(tried[-1], name, last_error))
             tried.append(name)
+            self.current_provider = name
             msgs = messages if name != "groq" else redact_private(messages)
             yielded_text = False
             try:

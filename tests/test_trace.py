@@ -131,3 +131,13 @@ async def test_voice_turn_trace_from_pipeline(cfg, tracker, reg, turns_file, spe
     assert stages["transcript"]["text"] == "what's the weather"
     assert row["provider"] == "groq" and "It's sunny" in stages["reply"]["text"]
     assert "first_audio" in stages and "end_of_speech" in stages
+
+
+async def test_first_token_names_the_provider_that_is_answering(cfg, tracker, reg, turns_file):  # noqa: F811
+    from blink.brain.base import ProviderError
+    agent, groq, cc = make_agent(cfg, tracker, reg, [ProviderError("down")], [text_turn("Hello from Claude.")])
+    agent.router.last_provider = "groq"          # left over from an earlier turn
+    await agent.handle("hello there", Spoken())
+    [row] = rows(turns_file)
+    first = next(s for s in row["stages"] if s["stage"] == "first_token")
+    assert first["provider"] == "claude_code" and row["provider"] == "claude_code"

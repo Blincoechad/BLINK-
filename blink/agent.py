@@ -270,7 +270,7 @@ class Agent:
                 if ev.type == "text":
                     if result.first_token_ms is None:
                         result.first_token_ms = (time.time() - started) * 1000
-                        trace.mark("first_token", provider=self.router.last_provider)
+                        trace.mark("first_token", provider=getattr(self.router, "current_provider", None))
                     text_out += ev.text
                     for sentence in splitter.feed(ev.text):
                         await out(sentence)
