@@ -21,6 +21,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
+from blink import trace
 from blink.brain.base import ProviderUnavailable
 from blink.brain.router import BrainRouter, classify
 from blink.config import Settings, settings as default_settings
@@ -174,6 +175,10 @@ class Agent:
         result = TurnResult()
         if not text:
             return result
+        self._own_trace = trace.current() is None
+        if self._own_trace:
+            trace.begin("text")
+        trace.set(transcript=text)
         self.bus.emit("transcript", {"who": "user", "text": text})
         await self.conversation.maybe_reset()
 
@@ -190,6 +195,7 @@ class Agent:
             result.killed = True
             if self.on_kill:
                 await self.on_kill()
+            trace.set(path="kill")
             await say("Standing down.")
             self._finish(result, started, stt_ms, text)
             self.state.set(State.IDLE)
@@ -197,6 +203,7 @@ class Agent:
 
         # 2. pending confirmation
         if self.pending:
+            trace.set(path="confirmation")
             await self._resolve_pending(text, say, result)
             self._finish(result, started, stt_ms, text)
             return result
@@ -204,6 +211,7 @@ class Agent:
         # 3. local intents
         for pattern, handler in self.intents:
             if pattern.search(text):
+                trace.set(path="local_intent", intent=pattern.pattern[:60])
                 self.state.set(State.THINKING)
                 reply = await handler(text)
                 if reply:
@@ -218,6 +226,7 @@ class Agent:
         # 4-5. the brain
         self.state.set(State.THINKING)
         route = classify(text)
+        trace.set(path="brain", route=route)
         self.conversation.add_user(text)
         try:
             await self._run_brain(text, route, say, result, started)
@@ -236,6 +245,7 @@ class Agent:
         system = await self.system_prompt(text)
 
         order = [p for p in self.router.order(route) if self.router.providers[p].available()]
+        trace.mark("brain_start", order=order, tool_count=len(tool_schemas), categories=sorted(cats))
         if route != "fast" and order and order[0] == "claude_code":
             await say("One moment, sir.")
 
@@ -260,18 +270,22 @@ class Agent:
                 if ev.type == "text":
                     if result.first_token_ms is None:
                         result.first_token_ms = (time.time() - started) * 1000
+                        trace.mark("first_token", provider=self.router.last_provider)
                     text_out += ev.text
                     for sentence in splitter.feed(ev.text):
                         await out(sentence)
                 elif ev.type == "tool_call":
                     calls.append(ev.tool_call)
                 elif ev.type == "notice":
+                    trace.mark("notice", text=ev.text)
                     self.bus.emit("alert", {"level": "info", "text": ev.text})
                     await say(ev.text)
             result.provider = self.router.last_provider
+            trace.mark("brain_done", provider=result.provider, round=_round, tool_calls=[c["name"] for c in calls])
             for sentence in splitter.flush():
                 await out(sentence)
             if hold and not calls and not self._cancelled and self._claims_without_acting(text_out):
+                trace.mark("claimed_without_tool", reply=text_out)
                 if not nudged:
                     log.warning("brain claimed an action without a tool call; asking it to call the tool: %r",
                                 text_out[:120])
@@ -308,10 +322,14 @@ class Agent:
                     self.conversation.add_assistant(readback)
                     self.bus.emit("confirm_request", {"tool": call["name"], "args": call["arguments"], "text": readback})
                     result.awaiting_confirmation = True
+                    trace.mark("confirm_request", tool=call["name"], args=json.dumps(call["arguments"], default=str))
                     await say(readback)
                     return
                 self.bus.emit("status", {"panel": "activity", "text": f"Running {call['name']}"})
+                trace.mark("tool_call", tool=call["name"], args=json.dumps(call["arguments"], default=str))
                 outcome = await self.tools.execute(call["name"], call["arguments"])
+                trace.mark("tool_result", tool=call["name"], ok=outcome.ok,
+                           result="[private]" if outcome.private else outcome.content)
                 self.conversation.add_tool_result(call["id"], call["name"], outcome.content, private=outcome.private)
                 if outcome.private and route == "fast":
                     route = "private"   # private data must not go back to Groq
@@ -340,7 +358,10 @@ class Agent:
         self.state.set(State.THINKING)
         call = pending.call
         result.tools_used.append(call["name"])
+        trace.mark("tool_call", tool=call["name"], confirmed=True)
         outcome = await self.tools.execute(call["name"], call["arguments"], confirmed=True)
+        trace.mark("tool_result", tool=call["name"], ok=outcome.ok,
+                   result="[private]" if outcome.private else outcome.content)
         self.conversation.add({"role": "system", "content": f"{call['name']} executed after confirmation. Result: "
                                f"{outcome.content[:1500]}", "private": outcome.private})
         if outcome.ok:
@@ -358,6 +379,11 @@ class Agent:
 
     def _finish(self, result: TurnResult, started: float, stt_ms: float | None, text: str) -> None:
         result.total_ms = (time.time() - started) * 1000
+        trace.mark("reply", text=result.reply)
+        trace.set(provider=result.provider or "local", tools=result.tools_used,
+                  awaiting_confirmation=result.awaiting_confirmation)
+        if getattr(self, "_own_trace", False):
+            trace.end()
         self.bus.emit("transcript", {"who": "blink", "text": result.reply, "provider": result.provider})
         if not getattr(self, "_log_latency", True):
             return

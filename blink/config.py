@@ -134,6 +134,8 @@ class Settings:
     conversation_idle_min: int = field(default_factory=lambda: _int("BLINK_CONVERSATION_IDLE_MIN", 10))
     ws_port: int = field(default_factory=lambda: _int("BLINK_WS_PORT", 47823))
     important_senders: list[str] = field(default_factory=lambda: _list("BLINK_IMPORTANT_SENDERS"))
+    # Per-turn stage timings in blink/logs/turns.jsonl (TURN_TRACE=0 turns it off).
+    turn_trace: bool = field(default_factory=lambda: _str("TURN_TRACE", "1").lower() in ("1", "on", "true", "yes"))
 
     # ---- paths ----
     root: Path = ROOT

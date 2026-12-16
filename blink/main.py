@@ -16,6 +16,7 @@ import logging
 import signal
 import sys
 
+from blink import trace
 from blink.agent import Agent
 from blink.config import settings
 from blink.cost.tracker import get_tracker
@@ -35,6 +36,7 @@ def setup_logging(verbose: bool = False) -> None:
         handlers.append(logging.StreamHandler(sys.stderr))
     logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO, handlers=handlers,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    trace.configure(settings.logs_dir / "turns.jsonl", settings.turn_trace)
     for noisy in ("httpx", "httpcore", "apscheduler", "chromadb", "urllib3", "websockets"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 

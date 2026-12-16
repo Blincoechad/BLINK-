@@ -18,6 +18,7 @@ import time
 
 import numpy as np
 
+from blink import trace
 from blink.agent import Agent
 from blink.audio.bargein import BargeInDetector, watch_for_barge_in
 from blink.audio.mic import MicStream
@@ -75,6 +76,7 @@ class VoicePipeline:
     async def handle_text(self, text: str) -> None:
         """Typed input from the HUD: same agent, spoken reply."""
         async with self._busy:
+            trace.begin("hud_text")
             await self._converse(text, stt_ms=None)
 
     # ------------------------------------------------------------------ main loop
@@ -154,6 +156,8 @@ class VoicePipeline:
         while not stop.is_set():
             if self._trigger.is_set():
                 log.info("push-to-talk")
+                trace.begin("voice")
+                trace.mark("wake", kind="ptt")
                 return ("ptt", "", None)
             try:
                 frame = await asyncio.wait_for(frames.get(), timeout=0.25)
@@ -163,6 +167,8 @@ class VoicePipeline:
                 continue
             if self.wake and self.wake.process(frame):
                 log.info("wake word (%s)", self.wake.label)
+                trace.begin("voice")
+                trace.mark("wake", kind=self.wake.label)
                 return ("wake", "", None)
         return None
 
@@ -173,11 +179,15 @@ class VoicePipeline:
         while not stop.is_set():
             if self._trigger.is_set():
                 log.info("push-to-talk")
+                trace.begin("voice")
+                trace.mark("wake", kind="ptt")
                 return ("ptt", "", None)
             audio = await record_utterance(frames, self.vad, silence_ms=self.cfg.vad_silence_ms,
                                            start_timeout=0.5, max_seconds=wake.MAX_SECONDS)
             if self._trigger.is_set():
                 log.info("push-to-talk")
+                trace.begin("voice")
+                trace.mark("wake", kind="ptt")
                 return ("ptt", "", None)
             if audio is None or self.mic.muted:
                 continue
@@ -198,6 +208,13 @@ class VoicePipeline:
             if not hit:
                 log.debug("overheard (no wake word): %r", text)
                 continue
+            # Timings count from end of speech (when the recorder stopped), like the latency log.
+            t = trace.begin("voice")
+            if t is not None:
+                t.started = t0
+            trace.mark("end_of_speech", at=t0)
+            trace.mark("wake", kind="whisper", raw=text, audio_s=round(len(audio) / 16000, 2),
+                       stt_ms=round(stt_ms), request=request)
             log.info("wake word (%s)%s", wake.label, f" + request ({stt_ms:.0f} ms)" if request else "")
             return ("whisper", request, stt_ms)
         return None
@@ -211,6 +228,7 @@ class VoicePipeline:
             if first_text:
                 # "Blink, what time is it?" — the request came with the wake word; no second listen.
                 text, stt_ms, first_text = first_text, first_stt_ms, None
+                trace.mark("transcript", text=text, with_wake=True)
                 machine.set(State.THINKING)
                 log.info("heard: %s (with wake word)", text)
                 interrupted = await self._converse(text, stt_ms, frames)
@@ -225,6 +243,8 @@ class VoicePipeline:
                 return
             machine.set(State.LISTENING)
             bus.emit("status", {"panel": "voice", "listening": True})
+            if trace.current() is None:
+                trace.begin("follow_up" if follow_ups else "barge_in" if preroll else "voice")
             if preroll is None:
                 drain(frames)
             q, pipe_task = frames, None
@@ -243,22 +263,33 @@ class VoicePipeline:
             if audio is None:
                 if not follow_ups:
                     log.info("listened but heard no speech")
+                    trace.set(outcome="no_speech")
+                    trace.end()
+                else:
+                    _drop_trace()       # a quiet follow-up window isn't a turn
                 machine.set(State.IDLE)
                 return
+            trace.mark("end_of_speech")
+            trace.mark("audio", audio_s=round(len(audio) / 16000, 2))
             machine.set(State.THINKING)
             t0 = time.time()
             try:
                 text = await self.stt.transcribe(audio)
             except Exception as e:
                 log.error("STT failed: %s", e)
+                trace.set(outcome="stt_error", error=str(e))
+                trace.end()
                 machine.error("speech recognition failed")
                 await self.speaker.speak("I didn't catch that, sir — my speech recognition is having a moment.")
                 await self.speaker.wait_idle(30)
                 machine.set(State.IDLE)
                 return
             stt_ms = (time.time() - t0) * 1000
+            trace.mark("transcript", text=text, stt_ms=round(stt_ms))
             if not text:
                 log.info("speech recognised as blank/noise (%.1f s of audio)", len(audio) / 16000)
+                trace.set(outcome="blank_transcript")
+                trace.end()
                 machine.set(State.IDLE)
                 return
             log.info("heard: %s (stt %.0f ms)", text, stt_ms)
@@ -320,6 +351,10 @@ class VoicePipeline:
         if barge_task and not barge_task.done():
             barge_task.cancel()
         first_audio_ms = (self.speaker.first_audio_at - started) * 1000 if self.speaker.first_audio_at else None
+        if self.speaker.first_audio_at:
+            trace.mark("first_audio", at=self.speaker.first_audio_at)
+        trace.set(interrupted=barge_result is not None)
+        trace.end()
         stt_part = stt_ms or 0
         log.info("latency: stt %.0f ms, first token %s ms, first audio %s ms (after end of speech: %s ms)",
                  stt_part, _fmt(result.first_token_ms), _fmt(first_audio_ms),
@@ -345,6 +380,11 @@ async def _pipe(src: asyncio.Queue, dst: asyncio.Queue, seconds: float) -> None:
             dst.put_nowait(await asyncio.wait_for(src.get(), 0.5))
         except (asyncio.TimeoutError, asyncio.QueueFull):
             continue
+
+
+def _drop_trace() -> None:
+    """A follow-up window that heard nothing isn't a turn: discard it without writing."""
+    trace._current = None
 
 
 def _fmt(v: float | None) -> str:
