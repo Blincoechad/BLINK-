@@ -7,6 +7,11 @@ auto routing (BLINK_BRAIN=auto):
   - Groq down / out of quota                             -> Claude Code, with a spoken heads-up
   - Anthropic API (paid) joins only if a key is set AND the daily budget is > 0
 
+claude-first routing (BLINK_BRAIN=claude_first):
+  - every turn tries Claude Code first (free on the subscription)
+  - if it fails, times out or hits its limit -> Groq (free), except private turns, which
+    never go to Groq -> the paid API only if a key is set AND the budget is > 0
+
 Privacy: tool results marked private (email bodies, texts, contacts, memories) are never
 sent to Groq. If a private tool result appears mid-turn the agent re-routes to "private",
 and when older private results sit in history we redact them for Groq.
@@ -94,7 +99,9 @@ class BrainRouter:
         """Provider names to try, best first, for this kind of turn."""
         paid = "anthropic_api" if self.providers.get("anthropic_api") and self.providers["anthropic_api"].available() else None
         forced = self.cfg.brain
-        if forced in ("groq", "claude_code", "anthropic_api"):
+        if forced == "claude_first":
+            seq = ["claude_code", "groq", paid]
+        elif forced in ("groq", "claude_code", "anthropic_api"):
             rest = [p for p in ("groq", "claude_code", "anthropic_api") if p != forced]
             seq = [forced] + rest
         elif route == "fast":

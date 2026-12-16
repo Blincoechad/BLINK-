@@ -162,8 +162,15 @@ class ClaudeCodeProvider(BrainProvider):
         filt = ToolTagFilter()
         usage = {"input_tokens": 0, "output_tokens": 0}
         got_result_error = None
+        loop = asyncio.get_running_loop()
+        overall_deadline = loop.time() + self.cfg.claude_code_timeout_s
+        first_wait = self.cfg.claude_code_first_token_timeout_s
+        started_output = False
         try:
-            async with asyncio.timeout(self.cfg.claude_code_timeout_s):
+            # Until Claude starts writing, wait at most CLAUDE_CODE_FIRST_TOKEN_TIMEOUT_S, so a stuck
+            # or rate-limited Claude Code hands over to the next brain quickly instead of after 2 minutes.
+            async with asyncio.timeout_at(min(overall_deadline, loop.time() + first_wait) if first_wait > 0
+                                       else overall_deadline) as deadline:
                 async for raw in proc.stdout:
                     line = raw.decode(errors="ignore").strip()
                     if not line:
@@ -175,6 +182,9 @@ class ClaudeCodeProvider(BrainProvider):
                     self._handle_meta_line(obj)
                     if obj.get("type") == "stream_event":
                         ev = obj.get("event", {})
+                        if not started_output and ev.get("type") == "content_block_delta":
+                            started_output = True
+                            deadline.reschedule(overall_deadline)
                         if ev.get("type") == "content_block_delta" and ev.get("delta", {}).get("type") == "text_delta":
                             text = filt.feed(ev["delta"]["text"])
                             if text:
@@ -190,7 +200,8 @@ class ClaudeCodeProvider(BrainProvider):
                             got_result_error = obj.get("result") or obj.get("subtype") or "unknown error"
         except TimeoutError as e:
             proc.kill()
-            raise ProviderError("Claude Code timed out") from e
+            raise ProviderError("Claude Code timed out" + ("" if started_output else
+                                                         " before it started answering")) from e
         finally:
             if proc.returncode is None:
                 try:

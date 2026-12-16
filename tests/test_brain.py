@@ -209,3 +209,57 @@ async def test_router_quota_warning_at_80_percent(cfg, tracker):
     r = BrainRouter(cfg, tracker, providers={"groq": ScriptedProvider("groq", [text_turn("hi")])})
     events = await collect(r.stream("s", [{"role": "user", "content": "x"}]))
     assert any(e.type == "notice" and "80 percent" in e.text for e in events)
+
+
+# ----------------------------------------------------------------- claude-first routing
+def _three(available_paid=False):
+    return {"groq": ScriptedProvider("groq", []), "claude_code": ScriptedProvider("claude_code", []),
+            "anthropic_api": ScriptedProvider("anthropic_api", [], available=available_paid)}
+
+
+def test_claude_first_order(cfg, tracker):
+    r = BrainRouter(dataclasses.replace(cfg, brain="claude_first"), tracker, providers=_three())
+    for route in ("fast", "complex", "dev"):
+        assert r.order(route) == ["claude_code", "groq"]
+    assert r.order("private") == ["claude_code"]          # private data never goes to Groq
+
+
+def test_claude_first_paid_only_with_budget(cfg, tracker):
+    free = BrainRouter(dataclasses.replace(cfg, brain="claude_first"), tracker, providers=_three(available_paid=False))
+    assert "anthropic_api" not in free.order("fast")       # the paid provider reports unavailable at $0
+    real = AnthropicAPIProvider(dataclasses.replace(cfg, brain="claude_first", anthropic_api_key="k"), tracker)
+    assert not real.available()                             # ...which the real one does when the budget is $0
+    paid_cfg = dataclasses.replace(cfg, brain="claude_first", daily_budget_usd=1.0, anthropic_api_key="k")
+    paid = BrainRouter(paid_cfg, tracker, providers=_three(available_paid=True))
+    assert paid.order("fast") == ["claude_code", "groq", "anthropic_api"]
+
+
+async def test_claude_first_falls_back_to_groq_with_notice(cfg, tracker):
+    from blink.brain.base import ProviderError
+    cc = ScriptedProvider("claude_code", [ProviderError("Claude Code timed out before it started answering")])
+    groq = ScriptedProvider("groq", [text_turn("Hello sir.")])
+    r = BrainRouter(dataclasses.replace(cfg, brain="claude_first"), tracker, providers={"groq": groq, "claude_code": cc})
+    events = await collect(r.stream("s", [{"role": "user", "content": "hi"}]))
+    notices = [e.text for e in events if e.type == "notice"]
+    assert notices and "Claude isn't responding" in notices[0] and "Switching to Groq" in notices[0]
+    assert r.last_provider == "groq"
+
+
+async def test_claude_first_rate_limited_on_both(cfg, tracker):
+    cc = ScriptedProvider("claude_code", [QuotaExceeded("5-hour limit")])
+    groq = ScriptedProvider("groq", [QuotaExceeded("429 rate limited")])
+    r = BrainRouter(dataclasses.replace(cfg, brain="claude_first"), tracker, providers={"groq": groq, "claude_code": cc})
+    with pytest.raises(ProviderUnavailable):
+        await collect(r.stream("s", [{"role": "user", "content": "hi"}]))
+
+
+async def test_claude_code_gives_up_fast_when_it_never_starts(cfg, tracker, tmp_path):
+    script = tmp_path / "claude"
+    script.write_text("#!/bin/sh\ncat > /dev/null\nexec sleep 10\n")
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    c = dataclasses.replace(cfg, claude_code_path=str(script), claude_code_first_token_timeout_s=0.5)
+    from blink.brain.base import ProviderError
+    t0 = time.time()
+    with pytest.raises(ProviderError, match="before it started"):
+        await collect(ClaudeCodeProvider(c, tracker).stream("s", [{"role": "user", "content": "x"}]))
+    assert time.time() - t0 < 8
