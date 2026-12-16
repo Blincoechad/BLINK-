@@ -107,6 +107,8 @@ class Settings:
     barge_in_echo_factor: float = field(default_factory=lambda: _float("BARGE_IN_ECHO_FACTOR", 2.5))
     follow_up_seconds: float = field(default_factory=lambda: _float("FOLLOW_UP_SECONDS", 5.0))
     deepgram_api_key: str = field(default_factory=lambda: _str("DEEPGRAM_API_KEY"))
+    # Where scripts/voice_check.py collects your clips. Saved only while that script is running.
+    voice_clips_dir: Path = field(default_factory=lambda: _path("VOICE_CLIPS_DIR", "tests/voice_clips"))
 
     # ---- voice out ----
     tts_engine: str = field(default_factory=lambda: _str("TTS_ENGINE", "piper").lower())

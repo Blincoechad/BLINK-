@@ -21,6 +21,7 @@ import numpy as np
 from blink import trace
 from blink.agent import Agent
 from blink.audio.bargein import BargeInDetector, watch_for_barge_in
+from blink.audio.clips import ClipSaver
 from blink.audio.mic import MicStream
 from blink.audio.stt import STT
 from blink.audio.tts import Speaker, TTS
@@ -50,6 +51,7 @@ class VoicePipeline:
         self._busy = asyncio.Lock()
         self.mic_ok = False
         self.status: dict = {}
+        self.clips = ClipSaver(self.cfg.voice_clips_dir)
         agent.on_kill = self._on_kill
 
     # ------------------------------------------------------------------ control
@@ -205,6 +207,7 @@ class VoicePipeline:
                 continue
             stt_ms = (time.time() - t0) * 1000
             hit, request = wake.match(text)
+            clip = self.clips.save(audio, "wake", raw=text, hit=hit)
             if not hit:
                 log.debug("overheard (no wake word): %r", text)
                 continue
@@ -214,7 +217,7 @@ class VoicePipeline:
                 t.started = t0
             trace.mark("end_of_speech", at=t0)
             trace.mark("wake", kind="whisper", raw=text, audio_s=round(len(audio) / 16000, 2),
-                       stt_ms=round(stt_ms), request=request)
+                       stt_ms=round(stt_ms), request=request, clip=clip)
             log.info("wake word (%s)%s", wake.label, f" + request ({stt_ms:.0f} ms)" if request else "")
             return ("whisper", request, stt_ms)
         return None
@@ -270,7 +273,7 @@ class VoicePipeline:
                 machine.set(State.IDLE)
                 return
             trace.mark("end_of_speech")
-            trace.mark("audio", audio_s=round(len(audio) / 16000, 2))
+            trace.mark("audio", audio_s=round(len(audio) / 16000, 2), clip=self.clips.save(audio, "request"))
             machine.set(State.THINKING)
             t0 = time.time()
             try:

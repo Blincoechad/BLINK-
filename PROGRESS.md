@@ -44,6 +44,29 @@
 - **Tests no longer write to the real `blink/logs/actions.log`** (they were adding fake "texted Mom" entries).
 - **Folder access under the LaunchAgent (probe as a launchd job, same Python):** Desktop, Documents, Downloads, Pictures, DesktopFolders and Spotlight are allowed. iCloud Drive didn't answer within 8 s (a permission prompt was probably waiting). `~/Library/Messages` is blocked until Full Disk Access is granted.
 
+## Siri-feel upgrade (branch `feat/siri-feel`, started 2026-12-16)
+
+**Baseline before any change:** 130 tests passed (`.venv/bin/python -m pytest -q`, 15.6 s).
+
+### "Working today" checklist (re-checked after every part)
+| Item | Automated test |
+|---|---|
+| Wake on "Blink", "Blink, <command>" in one breath, "Hey Blink" | `tests/test_audio.py` (wake matcher) + `tests/test_voice_clips.py` (your recorded voice) |
+| ⌥ Space push-to-talk | `tests/test_working_today.py` (new: pynput hotkey, Electron registration, WebSocket `ptt`) |
+| `find_and_open` | `tests/test_files.py`, `tests/test_agent.py` |
+| Confirm-before-send (texts / emails / calls) | `tests/test_agent.py`, `tests/test_tools.py` |
+| Piper voice (with `say` fallback) | `tests/test_audio.py` |
+| Orb + HUD (WebSocket server) | `tests/test_working_today.py` (new: snapshot, text, ptt, mute, stop, broadcast, local-only) |
+| LaunchAgent start-up | `tests/test_working_today.py` (new: plist starts `run_blink.sh` at login, PATH, installed copy matches) |
+| Morning briefing | `tests/test_proactive.py` |
+| Memory remember / recall | `tests/test_memory.py` |
+
+### Part 1: Reliability
+- **Turn trace** (`TURN_TRACE=1`): `blink/logs/turns.jsonl`, one line per turn with stage times counted from end of speech: wake (raw whisper text, clip), audio length, transcript, route, brain order, first token, tool calls + results (private results withheld), fallback notices, reply, first audio.
+- **Claude-first brain** (`BLINK_BRAIN=claude_first`, now set in `.env` at Chad's request): Claude Code → Groq (never for private data) → paid API only with a budget. `CLAUDE_CODE_FIRST_TOKEN_TIMEOUT_S=25` hands over quickly if Claude Code stalls. `auto` is unchanged.
+- **Voice check:** `scripts/voice_check.py` walks through the 20 commands with the real BLINK running and scores each turn (wake missed / bad transcript / fallback / no tool / wrong tool / wrong path / slow). Clips are saved only while the script runs (flag file), kept in `tests/voice_clips/labeled/` (gitignored), and unlabelled room audio is deleted at the end.
+- **Regression test:** `tests/test_voice_clips.py` re-runs wake + STT on those clips and fails if the wake rate or word accuracy drops below `tests/voice_clips/baseline.json`.
+
 ## Needs Chad to verify
 Full checklist: `docs/TESTING.md` → "Manual checklist". The main items:
 1. **Permissions** (docs/PERMISSIONS.md, docs/LAUNCH_AT_LOGIN.md): BLINK runs from the LaunchAgent, so grant them to **Python.app** (path in LAUNCH_AT_LOGIN.md), not Terminal. Microphone ✅. Still to do: Accessibility, iCloud Drive (answer the prompt), Automation (Messages / Contacts / System Events / Finder, asked on first use), Full Disk Access (reading texts), Screen Recording (screenshots).
