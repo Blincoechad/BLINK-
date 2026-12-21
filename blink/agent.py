@@ -32,6 +32,7 @@ from blink.memory.short_term import Conversation
 from blink.speech_text import SentenceSplitter, clean_for_speech
 from blink.state import State, StateMachine, machine as default_machine
 from blink.tools.registry import ToolRegistry, registry as default_registry
+from blink.vision import is_screen_question
 
 log = logging.getLogger("blink.agent")
 
@@ -132,6 +133,8 @@ class Agent:
         self.pending: PendingAction | None = None
         self.intents: list[Intent] = []
         self.memory_retriever: Callable[[str], Awaitable[str]] | None = None   # set in Phase 5
+        # "On my screen, ..." -> (question, persona) -> (reply, provider). Set by main (blink.vision).
+        self.screen_reader: Callable[[str, str], Awaitable[tuple[str, str | None]]] | None = None
         self.on_kill: Callable[[], Awaitable[None]] | None = None              # voice layer stops audio
         self._last_categories: set[str] = set()
         self._persona_template = self.cfg.persona_path.read_text()
@@ -222,6 +225,12 @@ class Agent:
                         await say(sentence)
                     self._finish(result, started, stt_ms, text)
                     return result
+
+        # 3b. "on my screen, ..." -> look at the monitors
+        if self.screen_reader and is_screen_question(text):
+            await self._answer_from_screen(text, say, result)
+            self._finish(result, started, stt_ms, text)
+            return result
 
         # 4-5. the brain
         self.state.set(State.THINKING)
@@ -335,6 +344,26 @@ class Agent:
                     route = "private"   # private data must not go back to Groq
             # loop: let the brain read the tool results and answer
         await say("I've gone round in circles on that one, sir. Could you rephrase?")
+
+    async def _answer_from_screen(self, text: str, say: Speak, result: TurnResult) -> None:
+        trace.set(path="screen")
+        self.state.set(State.THINKING)
+        self.conversation.add_user(text)
+        await say("Taking a look, sir.")
+        trace.mark("screen_start")
+        try:
+            reply, provider = await self.screen_reader(text, self.persona())
+        except Exception as e:
+            log.exception("screen reader failed")
+            reply, provider = "I couldn't get a look at your screen just now, sir.", None
+            self.state.error(str(e))
+        result.provider = provider
+        trace.mark("screen_done", provider=provider)
+        # The screen can show anything: keep this answer away from Groq in later turns.
+        self.conversation.add({"role": "assistant", "content": f"(Looked at his screen.) {reply}", "private": True})
+        splitter = SentenceSplitter()
+        for sentence in splitter.feed(reply) + splitter.flush():
+            await say(sentence)
 
     @staticmethod
     def _claims_without_acting(reply: str) -> bool:

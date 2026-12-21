@@ -46,9 +46,12 @@ Tip — trigger all prompts at once: in the HUD type *"look up Mom in my contact
 2. **+** → Terminal → on. Restart Terminal.
 BLINK only ever opens `chat.db` **read-only**, and text contents are treated as private (never sent to Groq).
 
-## 6. Screen Recording (screenshots)
+## 6. Screen Recording (screenshots and "on my screen" questions)
 1. **Privacy & Security** → **Screen & System Audio Recording**.
-2. **+** → Terminal → on. Restart Terminal.
+2. **+** → the app that runs BLINK → on. For the LaunchAgent that's **Python.app** (path in `LAUNCH_AT_LOGIN.md`): in the file picker press **⌘⇧G** (not the search box) and paste the path. From Terminal, pick Terminal.
+3. Restart BLINK (`launchctl kickstart -k gui/$(id -u)/com.blink.assistant`).
+
+Without it, macOS hands back only the wallpaper and menu bar, and BLINK says it can't see your windows.
 
 ---
 

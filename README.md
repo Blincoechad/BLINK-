@@ -53,6 +53,7 @@ That's it once setup is done (below). The orb appears bottom-right; BLINK greets
 - *"Any important emails?"* · *"Read the one from my manager."* · *"Draft a reply saying I'll be there."*
 - *"Text Mom I'm on my way."* · *"Call Dad."* · *"Read my recent texts from Sam."*
 - *"Open Visual Studio Code."* · *"Snap Safari to the right."* · *"Volume 30."* · *"Take a screenshot."* · *"Lock the screen."*
+- *"On my screen, what does this error mean?"* · *"What am I looking at?"* · *"Summarise the article on my left monitor."* — BLINK captures every monitor right then and answers (Claude Code, ~6 s).
 - *"Create a Vite project called portfolio."* · *"Start the dev server for portfolio."* · *"Git status on JobFisher."* · *"Commit it with the message 'fix nav'."*
 - *"Have Claude add a dark-mode toggle to portfolio."* (runs in the background; BLINK tells you when it's done)
 - *"Remember that my mom's birthday is March 3rd."* · *"What do you know about me?"* · *"Forget my coffee order."*

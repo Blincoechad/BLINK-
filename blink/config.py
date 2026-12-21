@@ -88,6 +88,13 @@ class Settings:
     anthropic_fast_model: str = field(default_factory=lambda: _str("BLINK_FAST_MODEL", "claude-haiku-5-5"))
     anthropic_smart_model: str = field(default_factory=lambda: _str("BLINK_SMART_MODEL", "claude-sonnet-5-5"))
 
+    # ---- screen vision ("on my screen ...") ----
+    screen_vision: bool = field(default_factory=lambda: _str("SCREEN_VISION", "on").lower() in ("1", "on", "true", "yes"))
+    # Claude Code model for screen questions; empty = CLAUDE_CODE_MODEL.
+    screen_vision_model: str = field(default_factory=lambda: _str("SCREEN_VISION_MODEL"))
+    # Each monitor's screenshot is shrunk to this many pixels on its long side (smaller = faster).
+    screen_vision_max_px: int = field(default_factory=lambda: _int("SCREEN_VISION_MAX_PX", 1600))
+
     # ---- voice in ----
     # WAKE_ENGINE=whisper: local whisper listens for WAKE_PHRASE as the first word ("Blink, what time is it?").
     # WAKE_ENGINE=openwakeword: a trained .onnx model (OPENWAKEWORD_MODEL_PATH) or the 'hey jarvis' stand-in.

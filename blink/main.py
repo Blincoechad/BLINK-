@@ -116,6 +116,9 @@ class Blink:
             self.agent.memory_retriever = lt.relevant_for_prompt
         except Exception as e:
             log.info("long-term memory unavailable: %s", e)
+        if settings.screen_vision:
+            from blink.vision import ScreenVision
+            self.agent.screen_reader = ScreenVision(settings, self.tracker).answer
         try:
             from blink.proactive.briefing import register_briefing_intent
             register_briefing_intent(self)
