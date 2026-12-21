@@ -18,8 +18,10 @@ import time
 
 import numpy as np
 
+from blink import trace
 from blink.agent import Agent
 from blink.audio.bargein import BargeInDetector, watch_for_barge_in
+from blink.audio.clips import ClipSaver
 from blink.audio.mic import MicStream
 from blink.audio.stt import STT
 from blink.audio.tts import Speaker, TTS
@@ -49,6 +51,7 @@ class VoicePipeline:
         self._busy = asyncio.Lock()
         self.mic_ok = False
         self.status: dict = {}
+        self.clips = ClipSaver(self.cfg.voice_clips_dir)
         agent.on_kill = self._on_kill
 
     # ------------------------------------------------------------------ control
@@ -75,6 +78,7 @@ class VoicePipeline:
     async def handle_text(self, text: str) -> None:
         """Typed input from the HUD: same agent, spoken reply."""
         async with self._busy:
+            trace.begin("hud_text")
             await self._converse(text, stt_ms=None)
 
     # ------------------------------------------------------------------ main loop
@@ -154,6 +158,8 @@ class VoicePipeline:
         while not stop.is_set():
             if self._trigger.is_set():
                 log.info("push-to-talk")
+                trace.begin("voice")
+                trace.mark("wake", kind="ptt")
                 return ("ptt", "", None)
             try:
                 frame = await asyncio.wait_for(frames.get(), timeout=0.25)
@@ -163,6 +169,8 @@ class VoicePipeline:
                 continue
             if self.wake and self.wake.process(frame):
                 log.info("wake word (%s)", self.wake.label)
+                trace.begin("voice")
+                trace.mark("wake", kind=self.wake.label)
                 return ("wake", "", None)
         return None
 
@@ -173,14 +181,22 @@ class VoicePipeline:
         while not stop.is_set():
             if self._trigger.is_set():
                 log.info("push-to-talk")
+                trace.begin("voice")
+                trace.mark("wake", kind="ptt")
                 return ("ptt", "", None)
             audio = await record_utterance(frames, self.vad, silence_ms=self.cfg.vad_silence_ms,
-                                           start_timeout=0.5, max_seconds=wake.MAX_SECONDS)
+                                           start_timeout=0.5, max_seconds=wake.MAX_SECONDS,
+                                           noise_tolerance=self.cfg.vad_noise_tolerance, pause_voice_ratio=self.cfg.vad_pause_voice_ratio)
             if self._trigger.is_set():
                 log.info("push-to-talk")
+                trace.begin("voice")
+                trace.mark("wake", kind="ptt")
                 return ("ptt", "", None)
-            if audio is None or self.mic.muted or self.speaker.speaking:
-                continue        # silence, or BLINK hearing its own voice from the speakers
+            if audio is None or self.mic.muted:
+                continue
+            if self._overlaps_own_voice(audio):
+                log.debug("ignored speech that overlapped BLINK's own voice")
+                continue
             if len(audio) / 16000 >= wake.MAX_SECONDS - 0.1:
                 continue        # long talk in the room, not a command
             t0 = time.time()
@@ -192,9 +208,19 @@ class VoicePipeline:
                 continue
             stt_ms = (time.time() - t0) * 1000
             hit, request = wake.match(text)
+            clip = self.clips.save(audio, "wake", raw=text, hit=hit)
             if not hit:
                 log.debug("overheard (no wake word): %r", text)
                 continue
+            # Timings count from when he stopped talking: the recorder stops VAD_SILENCE_MS later.
+            speech_end = t0 - self.cfg.vad_silence_ms / 1000
+            t = trace.begin("voice")
+            if t is not None:
+                t.started = speech_end
+            trace.mark("end_of_speech", at=speech_end)
+            trace.mark("recorder_stop", at=t0, silence_ms=self.cfg.vad_silence_ms)
+            trace.mark("wake", kind="whisper", raw=text, audio_s=round(len(audio) / 16000, 2),
+                       stt_ms=round(stt_ms), request=request, clip=clip)
             log.info("wake word (%s)%s", wake.label, f" + request ({stt_ms:.0f} ms)" if request else "")
             return ("whisper", request, stt_ms)
         return None
@@ -208,6 +234,7 @@ class VoicePipeline:
             if first_text:
                 # "Blink, what time is it?" — the request came with the wake word; no second listen.
                 text, stt_ms, first_text = first_text, first_stt_ms, None
+                trace.mark("transcript", text=text, with_wake=True)
                 machine.set(State.THINKING)
                 log.info("heard: %s (with wake word)", text)
                 interrupted = await self._converse(text, stt_ms, frames)
@@ -222,6 +249,8 @@ class VoicePipeline:
                 return
             machine.set(State.LISTENING)
             bus.emit("status", {"panel": "voice", "listening": True})
+            if trace.current() is None:
+                trace.begin("follow_up" if follow_ups else "barge_in" if preroll else "voice")
             if preroll is None:
                 drain(frames)
             q, pipe_task = frames, None
@@ -232,6 +261,7 @@ class VoicePipeline:
                 pipe_task = asyncio.create_task(_pipe(frames, q, 35.0))
             try:
                 audio = await record_utterance(q, self.vad, silence_ms=self.cfg.vad_silence_ms,
+                                               noise_tolerance=self.cfg.vad_noise_tolerance, pause_voice_ratio=self.cfg.vad_pause_voice_ratio,
                                                start_timeout=self.cfg.follow_up_seconds if follow_ups else 6.0)
             finally:
                 if pipe_task:
@@ -240,22 +270,35 @@ class VoicePipeline:
             if audio is None:
                 if not follow_ups:
                     log.info("listened but heard no speech")
+                    trace.set(outcome="no_speech")
+                    trace.end()
+                else:
+                    _drop_trace()       # a quiet follow-up window isn't a turn
                 machine.set(State.IDLE)
                 return
+            stopped = time.time()
+            trace.mark("end_of_speech", at=stopped - self.cfg.vad_silence_ms / 1000)
+            trace.mark("recorder_stop", at=stopped, silence_ms=self.cfg.vad_silence_ms)
+            trace.mark("audio", audio_s=round(len(audio) / 16000, 2), clip=self.clips.save(audio, "request"))
             machine.set(State.THINKING)
             t0 = time.time()
             try:
                 text = await self.stt.transcribe(audio)
             except Exception as e:
                 log.error("STT failed: %s", e)
+                trace.set(outcome="stt_error", error=str(e))
+                trace.end()
                 machine.error("speech recognition failed")
                 await self.speaker.speak("I didn't catch that, sir — my speech recognition is having a moment.")
                 await self.speaker.wait_idle(30)
                 machine.set(State.IDLE)
                 return
             stt_ms = (time.time() - t0) * 1000
+            trace.mark("transcript", text=text, stt_ms=round(stt_ms))
             if not text:
                 log.info("speech recognised as blank/noise (%.1f s of audio)", len(audio) / 16000)
+                trace.set(outcome="blank_transcript")
+                trace.end()
                 machine.set(State.IDLE)
                 return
             log.info("heard: %s (stt %.0f ms)", text, stt_ms)
@@ -271,6 +314,17 @@ class VoicePipeline:
                 continue
             machine.set(State.IDLE)
             return
+
+    def _overlaps_own_voice(self, audio: np.ndarray) -> bool:
+        """
+        Was BLINK talking at any point while this clip was recorded? Then the clip may be its own
+        voice from the speakers (its greeting starts with "BLINK…"), so it must not wake it.
+        The clip ended ~VAD_SILENCE_MS ago and lasted len(audio); 0.5 s margin for room echo.
+        """
+        if self.speaker.speaking:
+            return True
+        window = len(audio) / 16000 + self.cfg.vad_silence_ms / 1000 + 0.5
+        return time.monotonic() - self.speaker.last_audio_end < window
 
     def _wants_follow_up(self, follow_ups: int) -> bool:
         last = (self.agent.conversation.messages[-1:] or [{}])[0].get("content") or ""
@@ -306,6 +360,10 @@ class VoicePipeline:
         if barge_task and not barge_task.done():
             barge_task.cancel()
         first_audio_ms = (self.speaker.first_audio_at - started) * 1000 if self.speaker.first_audio_at else None
+        if self.speaker.first_audio_at:
+            trace.mark("first_audio", at=self.speaker.first_audio_at)
+        trace.set(interrupted=barge_result is not None)
+        trace.end()
         stt_part = stt_ms or 0
         log.info("latency: stt %.0f ms, first token %s ms, first audio %s ms (after end of speech: %s ms)",
                  stt_part, _fmt(result.first_token_ms), _fmt(first_audio_ms),
@@ -331,6 +389,11 @@ async def _pipe(src: asyncio.Queue, dst: asyncio.Queue, seconds: float) -> None:
             dst.put_nowait(await asyncio.wait_for(src.get(), 0.5))
         except (asyncio.TimeoutError, asyncio.QueueFull):
             continue
+
+
+def _drop_trace() -> None:
+    """A follow-up window that heard nothing isn't a turn: discard it without writing."""
+    trace.reset()
 
 
 def _fmt(v: float | None) -> str:

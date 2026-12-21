@@ -79,12 +79,21 @@ class Settings:
     claude_code_fast_model: str = field(default_factory=lambda: _str("CLAUDE_CODE_FAST_MODEL", "haiku"))
     claude_code_daily_soft_limit: int = field(default_factory=lambda: _int("CLAUDE_CODE_DAILY_SOFT_LIMIT", 150))
     claude_code_timeout_s: int = field(default_factory=lambda: _int("CLAUDE_CODE_TIMEOUT_S", 120))
+    # Give up on Claude Code (and fall back) if it hasn't started answering in this many seconds; 0 = off.
+    claude_code_first_token_timeout_s: float = field(default_factory=lambda: _float("CLAUDE_CODE_FIRST_TOKEN_TIMEOUT_S", 25))
     claude_code_dev_timeout_s: int = field(default_factory=lambda: _int("CLAUDE_CODE_DEV_TIMEOUT_S", 900))
     projects_dir: Path = field(default_factory=lambda: _path("BLINK_PROJECTS_DIR", "~/DesktopFolders/WebsiteBuild"))
 
     anthropic_api_key: str = field(default_factory=lambda: _str("ANTHROPIC_API_KEY"))
     anthropic_fast_model: str = field(default_factory=lambda: _str("BLINK_FAST_MODEL", "claude-haiku-5-5"))
     anthropic_smart_model: str = field(default_factory=lambda: _str("BLINK_SMART_MODEL", "claude-sonnet-5-5"))
+
+    # ---- screen vision ("on my screen ...") ----
+    screen_vision: bool = field(default_factory=lambda: _str("SCREEN_VISION", "on").lower() in ("1", "on", "true", "yes"))
+    # Claude Code model for screen questions; empty = CLAUDE_CODE_MODEL.
+    screen_vision_model: str = field(default_factory=lambda: _str("SCREEN_VISION_MODEL"))
+    # Each monitor's screenshot is shrunk to this many pixels on its long side (smaller = faster).
+    screen_vision_max_px: int = field(default_factory=lambda: _int("SCREEN_VISION_MAX_PX", 1600))
 
     # ---- voice in ----
     # WAKE_ENGINE=whisper: local whisper listens for WAKE_PHRASE as the first word ("Blink, what time is it?").
@@ -101,10 +110,16 @@ class Settings:
     whisper_threads: int = field(default_factory=lambda: _int("WHISPER_THREADS", 6))
     vad_silence_ms: int = field(default_factory=lambda: _int("VAD_SILENCE_MS", 700))
     vad_aggressiveness: int = field(default_factory=lambda: _int("VAD_AGGRESSIVENESS", 2))
+    # Share of "speech" frames still counted as silence at the end of an utterance (room noise). 0 = off.
+    vad_noise_tolerance: float = field(default_factory=lambda: _float("VAD_NOISE_TOLERANCE", 0.1))
+    # In the pause after he speaks, ignore sound quieter than this fraction of his voice. 0 = off.
+    vad_pause_voice_ratio: float = field(default_factory=lambda: _float("VAD_PAUSE_VOICE_RATIO", 0.4))
     barge_in: bool = field(default_factory=lambda: _str("BARGE_IN", "on").lower() in ("1", "on", "true", "yes"))
     barge_in_echo_factor: float = field(default_factory=lambda: _float("BARGE_IN_ECHO_FACTOR", 2.5))
     follow_up_seconds: float = field(default_factory=lambda: _float("FOLLOW_UP_SECONDS", 5.0))
     deepgram_api_key: str = field(default_factory=lambda: _str("DEEPGRAM_API_KEY"))
+    # Where scripts/voice_check.py collects your clips. Saved only while that script is running.
+    voice_clips_dir: Path = field(default_factory=lambda: _path("VOICE_CLIPS_DIR", "tests/voice_clips"))
 
     # ---- voice out ----
     tts_engine: str = field(default_factory=lambda: _str("TTS_ENGINE", "piper").lower())
@@ -134,6 +149,8 @@ class Settings:
     conversation_idle_min: int = field(default_factory=lambda: _int("BLINK_CONVERSATION_IDLE_MIN", 10))
     ws_port: int = field(default_factory=lambda: _int("BLINK_WS_PORT", 47823))
     important_senders: list[str] = field(default_factory=lambda: _list("BLINK_IMPORTANT_SENDERS"))
+    # Per-turn stage timings in blink/logs/turns.jsonl (TURN_TRACE=0 turns it off).
+    turn_trace: bool = field(default_factory=lambda: _str("TURN_TRACE", "1").lower() in ("1", "on", "true", "yes"))
 
     # ---- paths ----
     root: Path = ROOT

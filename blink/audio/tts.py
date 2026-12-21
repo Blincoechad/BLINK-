@@ -295,6 +295,7 @@ class Speaker:
         self._current = None
         self._tasks: list[asyncio.Task] = []
         self.first_audio_at: float | None = None
+        self.last_audio_end = 0.0      # time.monotonic() when playback last stopped (echo guard)
         self.silent = False           # --silent: go through every step but don't play audio (testing)
         self.use_sounddevice = True
         try:
@@ -349,6 +350,7 @@ class Speaker:
             self._current.stop()
         self._pending = 0
         self._idle.set()
+        self.last_audio_end = time.monotonic()
         self.bus.emit("voice_level", {"level": 0.0})
 
     def _done_one(self) -> None:
@@ -402,6 +404,7 @@ class Speaker:
                 self.bus.emit("voice_level", {"level": level_for_ui(pb.level())})
                 await asyncio.sleep(0.05)
             pb.close()
+            self.last_audio_end = time.monotonic()
             self._current = None
             if gen == self._gen:
                 self._done_one()

@@ -21,6 +21,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
+from blink import trace
 from blink.brain.base import ProviderUnavailable
 from blink.brain.router import BrainRouter, classify
 from blink.config import Settings, settings as default_settings
@@ -31,6 +32,7 @@ from blink.memory.short_term import Conversation
 from blink.speech_text import SentenceSplitter, clean_for_speech
 from blink.state import State, StateMachine, machine as default_machine
 from blink.tools.registry import ToolRegistry, registry as default_registry
+from blink.vision import is_screen_question
 
 log = logging.getLogger("blink.agent")
 
@@ -71,6 +73,15 @@ CATEGORY_KEYWORDS = {
     "memory": r"\b(remember|recall|forget|what do you know|do you remember|note that|my favou?rite)\b",
 }
 CORE_CATEGORIES = {"core", "memory"}
+
+# "Open WebsiteBuild" must end in a tool call, not a reply that only *says* it opened something.
+ACTION_REQUEST_RE = re.compile(r"\b(open|launch|pull up|bring up|show me|reveal)\b", re.I)
+CLAIMS_DONE_RE = re.compile(r"\b(opening|opened|(?:it's|is|now|'s) open|launching|launched|pull(?:ing|ed) up|"
+                            r"bringing up|brought up|here (?:it is|you go)|there you go|on (?:your|the) screen)\b"
+                            r"|\bdone,? sir\b|\ball done\b", re.I)
+NO_TOOL_NUDGE = ("You replied as if the action was done, but you did not call any tool, so nothing happened. "
+                 "Call the right tool now (find_and_open for a file or folder he named, open_app for an app, "
+                 "open_url for a website). Don't reply in text first.")
 
 
 def select_categories(text: str, previous: set[str] | None = None) -> set[str]:
@@ -122,6 +133,8 @@ class Agent:
         self.pending: PendingAction | None = None
         self.intents: list[Intent] = []
         self.memory_retriever: Callable[[str], Awaitable[str]] | None = None   # set in Phase 5
+        # "On my screen, ..." -> (question, persona) -> (reply, provider). Set by main (blink.vision).
+        self.screen_reader: Callable[[str, str], Awaitable[tuple[str, str | None]]] | None = None
         self.on_kill: Callable[[], Awaitable[None]] | None = None              # voice layer stops audio
         self._last_categories: set[str] = set()
         self._persona_template = self.cfg.persona_path.read_text()
@@ -165,6 +178,10 @@ class Agent:
         result = TurnResult()
         if not text:
             return result
+        self._own_trace = trace.current() is None
+        if self._own_trace:
+            trace.begin("text")
+        trace.set(transcript=text)
         self.bus.emit("transcript", {"who": "user", "text": text})
         await self.conversation.maybe_reset()
 
@@ -181,6 +198,7 @@ class Agent:
             result.killed = True
             if self.on_kill:
                 await self.on_kill()
+            trace.set(path="kill")
             await say("Standing down.")
             self._finish(result, started, stt_ms, text)
             self.state.set(State.IDLE)
@@ -188,6 +206,7 @@ class Agent:
 
         # 2. pending confirmation
         if self.pending:
+            trace.set(path="confirmation")
             await self._resolve_pending(text, say, result)
             self._finish(result, started, stt_ms, text)
             return result
@@ -195,6 +214,7 @@ class Agent:
         # 3. local intents
         for pattern, handler in self.intents:
             if pattern.search(text):
+                trace.set(path="local_intent", intent=pattern.pattern[:60])
                 self.state.set(State.THINKING)
                 reply = await handler(text)
                 if reply:
@@ -206,9 +226,16 @@ class Agent:
                     self._finish(result, started, stt_ms, text)
                     return result
 
+        # 3b. "on my screen, ..." -> look at the monitors
+        if self.screen_reader and is_screen_question(text):
+            await self._answer_from_screen(text, say, result)
+            self._finish(result, started, stt_ms, text)
+            return result
+
         # 4-5. the brain
         self.state.set(State.THINKING)
         route = classify(text)
+        trace.set(path="brain", route=route)
         self.conversation.add_user(text)
         try:
             await self._run_brain(text, route, say, result, started)
@@ -227,28 +254,59 @@ class Agent:
         system = await self.system_prompt(text)
 
         order = [p for p in self.router.order(route) if self.router.providers[p].available()]
+        trace.mark("brain_start", order=order, tool_count=len(tool_schemas), categories=sorted(cats))
         if route != "fast" and order and order[0] == "claude_code":
             await say("One moment, sir.")
 
+        wants_action = bool(ACTION_REQUEST_RE.search(text))
+        nudged = False
         for _round in range(MAX_TOOL_ROUNDS):
             splitter = SentenceSplitter()
             text_out, calls = "", []
+            # Until a tool has run for an action request, hold the words back: they may be a false "Opening it".
+            hold = wants_action and not result.tools_used
+            held: list[str] = []
+
+            async def out(sentence: str) -> None:
+                if hold:
+                    held.append(sentence)
+                else:
+                    await say(sentence)
+
             async for ev in self.router.stream(system, self.conversation.history(), tool_schemas, route=route):
                 if self._cancelled:
                     break
                 if ev.type == "text":
                     if result.first_token_ms is None:
                         result.first_token_ms = (time.time() - started) * 1000
+                        trace.mark("first_token", provider=getattr(self.router, "current_provider", None))
                     text_out += ev.text
                     for sentence in splitter.feed(ev.text):
-                        await say(sentence)
+                        await out(sentence)
                 elif ev.type == "tool_call":
                     calls.append(ev.tool_call)
                 elif ev.type == "notice":
+                    trace.mark("notice", text=ev.text)
                     self.bus.emit("alert", {"level": "info", "text": ev.text})
                     await say(ev.text)
             result.provider = self.router.last_provider
+            trace.mark("brain_done", provider=result.provider, round=_round, tool_calls=[c["name"] for c in calls])
             for sentence in splitter.flush():
+                await out(sentence)
+            if hold and not calls and not self._cancelled and self._claims_without_acting(text_out):
+                trace.mark("claimed_without_tool", reply=text_out)
+                if not nudged:
+                    log.warning("brain claimed an action without a tool call; asking it to call the tool: %r",
+                                text_out[:120])
+                    nudged = True
+                    self.conversation.add({"role": "system", "content": NO_TOOL_NUDGE})
+                    continue
+                log.warning("brain still didn't call a tool for %r", text[:80])
+                line = "I'm afraid I didn't manage to actually do that, sir. Could you say it again?"
+                self.conversation.add_assistant(line)
+                await say(line)
+                return
+            for sentence in held:
                 await say(sentence)
             if self._cancelled:
                 self.conversation.add_assistant(text_out + " [interrupted]")
@@ -273,15 +331,47 @@ class Agent:
                     self.conversation.add_assistant(readback)
                     self.bus.emit("confirm_request", {"tool": call["name"], "args": call["arguments"], "text": readback})
                     result.awaiting_confirmation = True
+                    trace.mark("confirm_request", tool=call["name"], args=json.dumps(call["arguments"], default=str))
                     await say(readback)
                     return
                 self.bus.emit("status", {"panel": "activity", "text": f"Running {call['name']}"})
+                trace.mark("tool_call", tool=call["name"], args=json.dumps(call["arguments"], default=str))
                 outcome = await self.tools.execute(call["name"], call["arguments"])
+                trace.mark("tool_result", tool=call["name"], ok=outcome.ok,
+                           result="[private]" if outcome.private else outcome.content)
                 self.conversation.add_tool_result(call["id"], call["name"], outcome.content, private=outcome.private)
                 if outcome.private and route == "fast":
                     route = "private"   # private data must not go back to Groq
             # loop: let the brain read the tool results and answer
         await say("I've gone round in circles on that one, sir. Could you rephrase?")
+
+    async def _answer_from_screen(self, text: str, say: Speak, result: TurnResult) -> None:
+        trace.set(path="screen")
+        self.state.set(State.THINKING)
+        self.conversation.add_user(text)
+        await say("Taking a look, sir.")
+        trace.mark("screen_start")
+        try:
+            reply, provider = await self.screen_reader(text, self.persona())
+        except Exception as e:
+            log.exception("screen reader failed")
+            reply, provider = "I couldn't get a look at your screen just now, sir.", None
+            self.state.error(str(e))
+        result.provider = provider
+        trace.mark("screen_done", provider=provider)
+        # The screen can show anything: keep this answer away from Groq in later turns.
+        self.conversation.add({"role": "assistant", "content": f"(Looked at his screen.) {reply}", "private": True})
+        splitter = SentenceSplitter()
+        for sentence in splitter.feed(reply) + splitter.flush():
+            await say(sentence)
+
+    @staticmethod
+    def _claims_without_acting(reply: str) -> bool:
+        """A reply to an action request that says it's done (or says nothing) but isn't a question."""
+        r = reply.strip()
+        if r.endswith("?"):
+            return False            # "Which one, sir?" is a fair answer
+        return not r or bool(CLAIMS_DONE_RE.search(r))
 
     async def _resolve_pending(self, text: str, say: Speak, result: TurnResult) -> None:
         pending, self.pending = self.pending, None
@@ -297,7 +387,10 @@ class Agent:
         self.state.set(State.THINKING)
         call = pending.call
         result.tools_used.append(call["name"])
+        trace.mark("tool_call", tool=call["name"], confirmed=True)
         outcome = await self.tools.execute(call["name"], call["arguments"], confirmed=True)
+        trace.mark("tool_result", tool=call["name"], ok=outcome.ok,
+                   result="[private]" if outcome.private else outcome.content)
         self.conversation.add({"role": "system", "content": f"{call['name']} executed after confirmation. Result: "
                                f"{outcome.content[:1500]}", "private": outcome.private})
         if outcome.ok:
@@ -315,6 +408,11 @@ class Agent:
 
     def _finish(self, result: TurnResult, started: float, stt_ms: float | None, text: str) -> None:
         result.total_ms = (time.time() - started) * 1000
+        trace.mark("reply", text=result.reply)
+        trace.set(provider=result.provider or "local", tools=result.tools_used,
+                  awaiting_confirmation=result.awaiting_confirmation)
+        if getattr(self, "_own_trace", False):
+            trace.end()
         self.bus.emit("transcript", {"who": "blink", "text": result.reply, "provider": result.provider})
         if not getattr(self, "_log_latency", True):
             return

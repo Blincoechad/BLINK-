@@ -7,6 +7,11 @@ auto routing (BLINK_BRAIN=auto):
   - Groq down / out of quota                             -> Claude Code, with a spoken heads-up
   - Anthropic API (paid) joins only if a key is set AND the daily budget is > 0
 
+claude-first routing (BLINK_BRAIN=claude_first):
+  - every turn tries Claude Code first (free on the subscription)
+  - if it fails, times out or hits its limit -> Groq (free), except private turns, which
+    never go to Groq -> the paid API only if a key is set AND the budget is > 0
+
 Privacy: tool results marked private (email bodies, texts, contacts, memories) are never
 sent to Groq. If a private tool result appears mid-turn the agent re-routes to "private",
 and when older private results sit in history we redact them for Groq.
@@ -18,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from typing import AsyncIterator
 
 from blink.brain.anthropic_api import AnthropicAPIProvider
@@ -49,6 +55,11 @@ COMPLEX_PATTERNS = re.compile(
 )
 
 ROUTES = ("fast", "private", "dev", "complex")
+
+# After a provider fails, skip it for this long while another one can answer, so a stalled brain
+# doesn't cost a timeout (and a spoken "switching" notice) on every tool round of the same request.
+FAIL_COOLDOWN_S = 60
+QUOTA_COOLDOWN_S = 300
 
 
 def classify(text: str) -> str:
@@ -84,6 +95,8 @@ class BrainRouter:
         }
         self._warned: set[str] = set()
         self.last_provider: str | None = None
+        self.current_provider: str | None = None     # the one streaming right now (for the turn trace)
+        self._cooling: dict[str, float] = {}         # provider -> time it may be tried first again
 
     @property
     def tracker(self) -> CostTracker:
@@ -94,7 +107,9 @@ class BrainRouter:
         """Provider names to try, best first, for this kind of turn."""
         paid = "anthropic_api" if self.providers.get("anthropic_api") and self.providers["anthropic_api"].available() else None
         forced = self.cfg.brain
-        if forced in ("groq", "claude_code", "anthropic_api"):
+        if forced == "claude_first":
+            seq = ["claude_code", "groq", paid]
+        elif forced in ("groq", "claude_code", "anthropic_api"):
             rest = [p for p in ("groq", "claude_code", "anthropic_api") if p != forced]
             seq = [forced] + rest
         elif route == "fast":
@@ -119,13 +134,18 @@ class BrainRouter:
                      route: str = "fast", fast_model: bool = False) -> AsyncIterator[BrainEvent]:
         tried: list[str] = []
         last_error: Exception | None = None
-        for name in self.order(route):
+        candidates = [n for n in self.order(route) if self.providers[n].available()]
+        now = time.monotonic()
+        fresh = [n for n in candidates if self._cooling.get(n, 0) <= now]
+        if fresh and fresh != candidates:
+            log.info("skipping %s (failed recently)", [n for n in candidates if n not in fresh])
+            candidates = fresh
+        for name in candidates:
             provider = self.providers[name]
-            if not provider.available():
-                continue
             if tried:
                 yield BrainEvent("notice", text=self._fallback_line(tried[-1], name, last_error))
             tried.append(name)
+            self.current_provider = name
             msgs = messages if name != "groq" else redact_private(messages)
             yielded_text = False
             try:
@@ -134,6 +154,7 @@ class BrainRouter:
                         yielded_text = True
                     yield ev
                 self.last_provider = name
+                self._cooling.pop(name, None)
                 warn = self._quota_warning(name)
                 if warn:
                     yield BrainEvent("notice", text=warn)
@@ -141,6 +162,8 @@ class BrainRouter:
             except (QuotaExceeded, ProviderUnavailable, ProviderError) as e:
                 log.warning("provider %s failed: %s", name, e)
                 last_error = e
+                self._cooling[name] = time.monotonic() + (QUOTA_COOLDOWN_S if isinstance(e, QuotaExceeded)
+                                                          else FAIL_COOLDOWN_S)
                 if yielded_text:
                     # Can't cleanly restart half-way through a spoken reply.
                     yield BrainEvent("text", text=" My apologies, sir, I lost my train of thought.")

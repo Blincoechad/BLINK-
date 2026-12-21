@@ -200,3 +200,95 @@ def test_mic_warns_once_on_digital_silence():
     assert len(alerts) == 1 and "Microphone" in alerts[0]["text"]
     mic._check_silent(np.ones(FRAME_SAMPLES, dtype=np.int16))
     assert not mic._warned_silent
+
+
+def test_wake_ignores_blinks_own_voice(cfg):
+    """BLINK's greeting ("BLINK online…") from the speakers must not wake it."""
+    import time
+    import types
+    from blink.audio.pipeline import VoicePipeline
+    vp = VoicePipeline(types.SimpleNamespace(on_kill=None), cfg=cfg)
+    clip = np.zeros(16000 * 2, dtype=np.int16)                    # a 2 s clip that just ended
+    vp.speaker.last_audio_end = time.monotonic() - 1.0             # BLINK stopped talking 1 s ago
+    assert vp._overlaps_own_voice(clip)
+    vp.speaker.last_audio_end = time.monotonic() - 10.0            # long before the clip
+    assert not vp._overlaps_own_voice(clip)
+
+
+# ---- 3 s pause wait + room-noise tolerance (VAD_SILENCE_MS=3000, VAD_NOISE_TOLERANCE=0.1)
+async def _record(frames, **kw):
+    from blink.audio.vad import record_utterance
+    q = asyncio.Queue()
+    for f in frames:
+        q.put_nowait(f)
+    return await record_utterance(q, EnergyVAD(), start_timeout=1.0, **kw)
+
+
+async def test_pause_shorter_than_the_wait_keeps_one_utterance():
+    # "open my ... (2 s pause) ... website folder": with a 3 s wait it is one recording
+    frames = [tone(0.3)] * 30 + [SILENCE] * 66 + [tone(0.3)] * 30 + [SILENCE] * 110
+    audio = await _record(frames, silence_ms=3000, noise_tolerance=0.1)
+    assert audio is not None and len(audio) / 16000 > 3.5        # both halves are in it
+
+
+async def test_short_wait_still_splits_at_a_pause():
+    frames = [tone(0.3)] * 30 + [SILENCE] * 66 + [tone(0.3)] * 30 + [SILENCE] * 30
+    audio = await _record(frames, silence_ms=700)
+    assert audio is not None and len(audio) / 16000 < 1.6        # only the first half
+
+
+async def test_room_noise_does_not_keep_the_recording_open():
+    # 1 s of speech, then "silence" with a noise blip every 12 frames (a fan / TV)
+    noisy = ([SILENCE] * 11 + [tone(0.3)]) * 40
+    audio = await _record([tone(0.3)] * 33 + noisy, silence_ms=3000, noise_tolerance=0.1, max_seconds=15)
+    assert audio is not None and len(audio) / 16000 < 2.0        # ended ~3 s after speech, trimmed
+
+
+async def test_without_tolerance_noise_runs_to_the_limit():
+    noisy = ([SILENCE] * 11 + [tone(0.3)]) * 40
+    audio = await _record([tone(0.3)] * 33 + noisy, silence_ms=3000, noise_tolerance=0.0, max_seconds=6)
+    assert audio is not None and len(audio) / 16000 > 5.5        # the old behaviour, kept when tolerance=0
+
+
+async def test_talking_again_inside_the_window_continues():
+    # a pause with real speech resuming at 2.5 s must not be treated as silence
+    frames = [tone(0.3)] * 30 + [SILENCE] * 83 + [tone(0.3)] * 20 + [SILENCE] * 110
+    audio = await _record(frames, silence_ms=3000, noise_tolerance=0.1)
+    assert audio is not None and len(audio) / 16000 > 4.0
+
+
+def test_noise_tolerance_setting_defaults_on(cfg):
+    assert cfg.vad_noise_tolerance == 0.1
+
+
+# ---- background sound is ignored during the pause (VAD_PAUSE_VOICE_RATIO=0.4)
+BACKGROUND = 0.09          # a TV/music level the energy VAD calls "speech" (threshold 0.05)
+
+
+async def test_background_sound_in_the_pause_is_ignored():
+    frames = [tone(0.4)] * 40 + [tone(BACKGROUND)] * 300            # 1.2 s voice, then 9 s of TV
+    audio = await _record(frames, silence_ms=3000, noise_tolerance=0.1, pause_voice_ratio=0.4, max_seconds=15)
+    assert audio is not None and len(audio) / 16000 < 2.0          # ended 3 s after he stopped
+
+
+async def test_background_sound_keeps_it_open_when_the_setting_is_off():
+    frames = [tone(0.4)] * 40 + [tone(BACKGROUND)] * 300
+    audio = await _record(frames, silence_ms=3000, noise_tolerance=0.1, pause_voice_ratio=0.0, max_seconds=6)
+    assert audio is not None and len(audio) / 16000 > 5.5
+
+
+async def test_his_voice_after_a_pause_over_background_still_continues():
+    # voice, 2 s of TV only, voice again (a bit quieter), then TV
+    frames = ([tone(0.4)] * 40 + [tone(BACKGROUND)] * 66 + [tone(0.3)] * 30 + [tone(BACKGROUND)] * 300)
+    audio = await _record(frames, silence_ms=3000, noise_tolerance=0.1, pause_voice_ratio=0.4, max_seconds=15)
+    assert audio is not None and 4.0 < len(audio) / 16000 < 5.0    # both parts kept, TV tail trimmed
+
+
+async def test_background_before_he_speaks_does_not_set_a_low_bar():
+    frames = [tone(BACKGROUND)] * 20 + [tone(0.4)] * 40 + [tone(BACKGROUND)] * 300
+    audio = await _record(frames, silence_ms=3000, noise_tolerance=0.1, pause_voice_ratio=0.4, max_seconds=15)
+    assert audio is not None and len(audio) / 16000 < 2.8
+
+
+def test_pause_voice_ratio_defaults_on(cfg):
+    assert cfg.vad_pause_voice_ratio == 0.4

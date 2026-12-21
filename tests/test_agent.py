@@ -150,3 +150,59 @@ def test_tool_category_selection():
     assert "google" in select_categories("what's on my calendar tomorrow")
     assert "google" in select_categories("and after that?", previous={"google"})
     assert "phone" not in select_categories("what's the weather")
+
+
+# ----------------------------------------------------------------------------- "open X" must call a tool
+@pytest.fixture
+def reg_open(reg):
+    @tool("find_and_open", "find a file or folder by name and open it", {"name": {"type": "string"}},
+          required=["name"], category="mac", reg=reg)
+    async def find_and_open(name):
+        reg.executed.append(("find_and_open", name))
+        return {"opened": f"/Users/chad/DesktopFolders/{name}"}
+    return reg
+
+
+async def test_open_request_calls_find_and_open(cfg, tracker, reg_open):
+    agent, groq, _ = make_agent(cfg, tracker, reg_open, [
+        tool_turn("find_and_open", {"name": "WebsiteBuild"}), text_turn("WebsiteBuild is open, sir.")])
+    out = Spoken()
+    await agent.handle("open WebsiteBuild", out)
+    assert reg_open.executed == [("find_and_open", "WebsiteBuild")]
+    assert "find_and_open" in [t["function"]["name"] for t in groq.calls[0]["tools"]]
+    assert out == ["WebsiteBuild is open, sir."]
+
+
+async def test_claiming_without_a_tool_call_is_caught(cfg, tracker, reg_open):
+    """The brain says 'Opening…' but calls nothing: that line is never spoken, it's told to call the tool."""
+    agent, groq, _ = make_agent(cfg, tracker, reg_open, [
+        text_turn("Opening your B_L_I_N_K folder now, sir."),
+        tool_turn("find_and_open", {"name": "B_L_I_N_K"}),
+        text_turn("Your project folder is open, sir.")])
+    out = Spoken()
+    res = await agent.handle("open my B_L_I_N_K folder", out)
+    assert reg_open.executed == [("find_and_open", "B_L_I_N_K")]
+    assert not any("Opening your" in s for s in out)
+    assert out[-1] == "Your project folder is open, sir." and res.tools_used == ["find_and_open"]
+    assert "did not call any tool" in groq.calls[1]["messages"][-1]["content"]
+
+
+async def test_repeated_false_claim_is_admitted_not_spoken(cfg, tracker, reg_open):
+    agent, _, _ = make_agent(cfg, tracker, reg_open, [
+        text_turn("Opening it, sir."), text_turn("Done, sir.")])
+    out = Spoken()
+    await agent.handle("open WebsiteBuild", out)
+    assert reg_open.executed == []
+    assert out == ["I'm afraid I didn't manage to actually do that, sir. Could you say it again?"]
+
+
+async def test_clarifying_question_and_plain_answers_pass(cfg, tracker, reg_open):
+    agent, groq, _ = make_agent(cfg, tracker, reg_open, [
+        text_turn("Which one, sir: the project or the archive?"),
+        text_turn("Open source means the code is public.")])
+    out = Spoken()
+    await agent.handle("open WebsiteBuild", out)
+    assert out == ["Which one, sir: the project or the archive?"]
+    out2 = Spoken()
+    await agent.handle("what does open source mean", out2)
+    assert out2 == ["Open source means the code is public."] and len(groq.calls) == 2   # no nudge round

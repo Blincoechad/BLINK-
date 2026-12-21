@@ -28,3 +28,6 @@ ui/electron/out/
 
 # Locally built tools (whisper.cpp)
 vendor/
+
+# Chad's voice clips and voice-check reports (stay on this Mac)
+tests/voice_clips/
