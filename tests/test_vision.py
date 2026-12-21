@@ -19,6 +19,12 @@ from tests.test_agent import Spoken, make_agent
     "what am I looking at",
     "summarise the article on my left monitor",
     "what's on my screen",
+    # Chad's own phrasings from the voice log
+    "Can you view my screen?",
+    "Okay, so I allowed it. Are you able to view my screen now?",
+    "Can you see what's on my screen right now?",
+    "What's the code for that's viewed on my screen right now? What's the code on my screen for?",
+    "read the email on my right monitor",
 ])
 def test_screen_questions(text):
     assert is_screen_question(text)
@@ -31,6 +37,11 @@ def test_screen_questions(text):
     "open Chrome on my second monitor",
     "move this window to the other monitor",
     "lock the screen",
+    "lock my screen",
+    "make my screen brighter",
+    "turn off my monitor",
+    "can you take a screenshot of my screen",
+    "put Safari on the left monitor",
 ])
 def test_not_screen_questions(text):
     assert not is_screen_question(text)
@@ -173,3 +184,16 @@ async def test_agent_without_screen_reader_uses_brain(cfg, tracker, empty_reg):
     out = Spoken()
     await agent.handle("what's on my screen", out)
     assert groq.calls
+
+
+async def test_look_at_screen_tool_for_any_phrasing(cfg, tracker, tmp_path):
+    from blink.tools.registry import ToolRegistry
+    from blink.vision import register_screen_tool
+    script, _ = fake_claude(tmp_path, result="You've got Safari open, sir.")
+    c = dataclasses.replace(cfg, claude_code_path=str(script))
+    reg = ToolRegistry()
+    register_screen_tool(reg, ScreenVision(c, tracker, capture=fake_capture(tmp_path)), lambda: "You are BLINK.")
+    t = reg.get("look_at_screen")
+    assert t.category == "core" and t.private
+    out = await reg.execute("look_at_screen", {"question": "anything open?"})
+    assert out.ok and out.private and "Safari" in out.content

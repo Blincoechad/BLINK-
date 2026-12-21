@@ -117,8 +117,10 @@ class Blink:
         except Exception as e:
             log.info("long-term memory unavailable: %s", e)
         if settings.screen_vision:
-            from blink.vision import ScreenVision
-            self.agent.screen_reader = ScreenVision(settings, self.tracker).answer
+            from blink.vision import ScreenVision, register_screen_tool
+            vision = ScreenVision(settings, self.tracker)
+            self.agent.screen_reader = vision.answer
+            register_screen_tool(self.tools, vision, self.agent.persona)
         try:
             from blink.proactive.briefing import register_briefing_intent
             register_briefing_intent(self)

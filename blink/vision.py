@@ -37,19 +37,20 @@ from blink.cost.tracker import CostTracker, estimate_cost, get_tracker
 
 log = logging.getLogger("blink.vision")
 
-# Turns that ask about what's on the screen.
+# Turns that ask about what's on the screen: any mention of "my screen" / "the monitor" /
+# "my left display" ("can you view my screen?", "on my screen, what's this?"), plus "what am I looking at".
 SCREEN_RE = re.compile(
-    r"\bon (?:my|the|this|these) (?:(?:left|right|main|other|second|first|big|top|bottom|laptop|middle) )?(?:screens?|monitors?|displays?)\b"
-    r"|\b(?:look|looking|glance) at (?:my|the|this) (?:screens?|monitors?|displays?)\b"
-    r"|\bsee (?:my|the) (?:screens?|monitors?)\b"
-    r"|\bwhat'?s on (?:my|the) (?:screens?|monitors?|displays?)\b"
-    r"|\bwhat am i looking at\b",
+    r"\b(?:my|the|this|these|that)\s+(?:(?:left|right|main|other|second|first|big|top|bottom|laptop|middle|"
+    r"vertical|portrait)\s+)?(?:screens?|monitors?|displays?)\b"
+    r"|\bwhat am i (?:looking at|seeing|viewing)\b",
     re.I,
 )
-# ...unless it's a command that merely mentions the screen ("snap Safari to the left on my screen").
+# ...unless it's a command about the screen itself ("lock the screen", "snap Safari to the left monitor").
 SCREEN_ACTION_RE = re.compile(
-    r"^\W*(?:(?:hey\s+)?blink\W*)?(?:please\s+)?(?:open|launch|quit|close|move|snap|resize|put|drag|"
-    r"maximi[sz]e|minimi[sz]e|take a screen ?shot|screen ?shot|lock|full ?screen|turn|set|dim|brighten)\b",
+    r"^\W*(?:(?:hey\s+)?blink\W*)?(?:please\s+|can you\s+|could you\s+)?(?:open|launch|quit|close|move|snap|resize|"
+    r"put|drag|send|maximi[sz]e|minimi[sz]e|take|lock|full ?screen|turn|set|dim|brighten|make|increase|decrease|"
+    r"raise|lower|wake|sleep|mirror|share|record|switch)\b"
+    r"|\b(?:screen ?shot|brightness|brighter|dimmer|full ?screen|screen ?saver|screen ?time|lock (?:my |the )?screen)\b",
     re.I,
 )
 
@@ -233,3 +234,19 @@ class ScreenVision:
         u = data.get("usage") or {}
         self.tracker.log("anthropic_api", model, "llm", u.get("input_tokens", 0), u.get("output_tokens", 0))
         return "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
+
+
+def register_screen_tool(reg, vision: "ScreenVision", persona: Callable[[], str]) -> None:
+    """Give the brain a look_at_screen tool, for screen questions the trigger phrases miss."""
+    from blink.tools.registry import tool
+
+    @tool("look_at_screen",
+          "Look at Chad's monitors right now (screenshots of every display) and answer his question about "
+          "what's on them. Use for ANY question about his screen, monitors, an open window, code, an error, "
+          "a page or anything he is looking at. You CAN see his screen with this tool.",
+          {"question": {"type": "string", "description": "His question, in his words"}},
+          required=["question"], category="core", private=True,
+          timeout=vision.cfg.claude_code_timeout_s + 30, reg=reg)
+    async def look_at_screen(question: str):
+        reply, provider = await vision.answer(question, persona())
+        return {"answer": reply, "seen_by": provider or "nothing (capture or vision failed)"}
