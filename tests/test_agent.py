@@ -206,3 +206,20 @@ async def test_clarifying_question_and_plain_answers_pass(cfg, tracker, reg_open
     out2 = Spoken()
     await agent.handle("what does open source mean", out2)
     assert out2 == ["Open source means the code is public."] and len(groq.calls) == 2   # no nudge round
+
+
+@pytest.mark.parametrize("text", ["thanks", "Thank you, Blink.", "that's all", "no thanks", "nope", "I'm good",
+                                  "Okay, thanks, that's all.", "bye", "no, that's it"])
+async def test_dismissal_ends_conversation(cfg, tracker, reg, text):
+    agent, groq, _ = make_agent(cfg, tracker, reg, [])
+    out = Spoken()
+    await agent.handle(text, out)
+    assert agent.conversation_over and out == ["Very good, sir."] and not groq.calls
+
+
+@pytest.mark.parametrize("text", ["thanks for opening Safari, now open Mail", "no I meant the other file",
+                                  "what's the weather"])
+async def test_real_requests_are_not_dismissals(cfg, tracker, reg, text):
+    agent, groq, _ = make_agent(cfg, tracker, reg, [text_turn("Right away, sir.")])
+    await agent.handle(text, Spoken())
+    assert not agent.conversation_over and groq.calls

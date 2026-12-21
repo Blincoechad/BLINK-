@@ -51,6 +51,16 @@ YES_RE = re.compile(
     r"make the call|place (?:it|the call)|call (?:him|her|them)|delete it|push it|commit it|quit it|go for it|please do)\b",
     re.I,
 )
+# "Thanks, that's all" / "no" / "I'm good": end the back-and-forth and go back to waiting for "Blink".
+DISMISS_RE = re.compile(
+    r"^\W*(?:(?:ok(?:ay)?|alright|cool|great|perfect|awesome)\W*)?(?:(?:no|nope|nah)\W*)?"
+    r"(?:(?:thanks?|thank you|cheers)(?:\s+(?:blink|sir|buddy|man))?\W*)?"
+    r"(?:(?:that'?s|that is) (?:all|it|everything)(?: for now)?|i'?m (?:good|done|all set)|we'?re (?:good|done)|"
+    r"nothing else|all set|good ?bye|bye|later|see you|that'?ll be all|no thanks?|thanks?|thank you|cheers|"
+    r"no|nope|nah)?(?:\s+(?:blink|sir|buddy|man))?\W*$",
+    re.I,
+)
+
 NEGATION_RE = re.compile(r"\b(no|not|don'?t|wait|hold on|stop|cancel|never)\b", re.I)
 
 # Keyword -> tool categories. Sending only relevant tools keeps each Groq request small
@@ -139,6 +149,7 @@ class Agent:
         self._last_categories: set[str] = set()
         self._persona_template = self.cfg.persona_path.read_text()
         self._cancelled = False
+        self.conversation_over = False   # set when he dismisses BLINK; the voice loop stops listening
 
     @property
     def tracker(self) -> CostTracker:
@@ -174,6 +185,7 @@ class Agent:
         started = time.time()
         self._log_latency = log_latency
         self._cancelled = False
+        self.conversation_over = False
         text = user_text.strip()
         result = TurnResult()
         if not text:
@@ -199,6 +211,7 @@ class Agent:
             if self.on_kill:
                 await self.on_kill()
             trace.set(path="kill")
+            self.conversation_over = True
             await say("Standing down.")
             self._finish(result, started, stt_ms, text)
             self.state.set(State.IDLE)
@@ -209,6 +222,18 @@ class Agent:
             trace.set(path="confirmation")
             await self._resolve_pending(text, say, result)
             self._finish(result, started, stt_ms, text)
+            return result
+
+        # 2b. "thanks, that's all" -> stop the back-and-forth
+        if DISMISS_RE.match(text):
+            trace.set(path="dismiss")
+            self.conversation_over = True
+            self.conversation.add_user(text)
+            line = "Very good, sir."
+            self.conversation.add_assistant(line)
+            await say(line)
+            self._finish(result, started, stt_ms, text)
+            self.state.set(State.IDLE)
             return result
 
         # 3. local intents

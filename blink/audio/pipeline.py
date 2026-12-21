@@ -327,9 +327,16 @@ class VoicePipeline:
         return time.monotonic() - self.speaker.last_audio_end < window
 
     def _wants_follow_up(self, follow_ups: int) -> bool:
+        """After BLINK speaks, keep listening (no wake word) for his reply?"""
+        mode = self.cfg.follow_up_mode
+        if mode == "off" or self.cfg.follow_up_seconds <= 0 or self.agent.conversation_over:
+            return False
+        if self.agent.pending:                  # a read-back waiting for "yes" always gets a listen
+            return follow_ups < max(3, self.cfg.follow_up_max)
+        if mode == "always":
+            return follow_ups < self.cfg.follow_up_max
         last = (self.agent.conversation.messages[-1:] or [{}])[0].get("content") or ""
-        return bool((self.agent.pending or last.strip().endswith("?")) and follow_ups < 3
-                    and self.cfg.follow_up_seconds > 0)
+        return last.strip().endswith("?") and follow_ups < 3
 
     async def _converse(self, text: str, stt_ms: float | None,
                         frames: asyncio.Queue | None = None) -> list[np.ndarray] | None:

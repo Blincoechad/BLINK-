@@ -21,7 +21,7 @@ from blink.cost.tracker import CostTracker  # noqa: E402
 def cfg(tmp_path):
     s = Settings()
     return dataclasses.replace(s, data_dir=tmp_path, logs_dir=tmp_path, groq_api_key="test-key",
-                               daily_budget_usd=0.0, brain="auto")
+                               daily_budget_usd=0.0, brain="auto", follow_up_mode="questions")
 
 
 @pytest.fixture

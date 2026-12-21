@@ -72,3 +72,83 @@ async def test_voice_turn_writes_one_trace_line(cfg, tracker, reg, speaker, tmp_
         trace.configure(None, enabled=True)
         trace.reset()
         await speaker.close()
+
+
+class SeqSTT(FakeSTT):
+    """Returns one transcript per utterance, in order."""
+
+    def __init__(self, texts):
+        super().__init__("")
+        self.texts = list(texts)
+
+    async def transcribe(self, audio):
+        self.heard.append(len(audio))
+        return self.texts.pop(0)
+
+
+async def _talk(frames, stt, after_heard):
+    """Speak one utterance once STT has heard `after_heard` clips and BLINK has had time to reply."""
+    from blink.state import State, machine
+    while len(stt.heard) < after_heard:
+        await asyncio.sleep(0.01)
+    if after_heard:             # wait for BLINK to finish its reply and open the follow-up window
+        while machine.state != State.LISTENING:
+            await asyncio.sleep(0.01)
+    await asyncio.sleep(0.05)
+    for f in [tone(0.3)] * 25 + [SILENCE] * 30:
+        frames.put_nowait(f)
+
+
+def _follow_up_pipeline(cfg, tracker, reg, speaker, turns, texts, **over):  # noqa: F811
+    import dataclasses
+    c = dataclasses.replace(cfg, follow_up_seconds=0.6, vad_silence_ms=300, **over)
+    agent, groq, _ = make_agent(c, tracker, reg, turns)
+    p = VoicePipeline(agent, mic=False, cfg=c)
+    p.vad, p.stt, p.speaker = EnergyVAD(), SeqSTT(texts), speaker
+    return p, groq
+
+
+async def test_always_mode_listens_after_a_plain_answer(cfg, tracker, reg, speaker):  # noqa: F811
+    p, groq = _follow_up_pipeline(cfg, tracker, reg, speaker,
+                                  [text_turn("It's sunny, sir."), text_turn("Rain tomorrow, sir.")],
+                                  ["what's the weather", "and tomorrow"], follow_up_mode="always")
+    frames = asyncio.Queue()
+    feed = asyncio.gather(_talk(frames, p.stt, 0), _talk(frames, p.stt, 1))
+    await p._listen_and_respond(frames)
+    await feed
+    assert [c["messages"][-1]["content"] for c in groq.calls] == ["what's the weather", "and tomorrow"]
+    assert speaker.engine.said == ["It's sunny, sir.", "Rain tomorrow, sir."]
+    await speaker.close()
+
+
+async def test_thanks_ends_the_conversation(cfg, tracker, reg, speaker):  # noqa: F811
+    p, groq = _follow_up_pipeline(cfg, tracker, reg, speaker, [text_turn("It's sunny, sir.")],
+                                  ["what's the weather", "thanks, that's all"], follow_up_mode="always")
+    frames = asyncio.Queue()
+    feed = asyncio.gather(_talk(frames, p.stt, 0), _talk(frames, p.stt, 1))
+    started = asyncio.get_running_loop().time()
+    await p._listen_and_respond(frames)
+    await feed
+    assert len(groq.calls) == 1 and speaker.engine.said[-1] == "Very good, sir."
+    assert p.agent.conversation_over
+    # it returned right after the dismissal, without opening another listening window
+    assert asyncio.get_running_loop().time() - started < 3
+    await speaker.close()
+
+
+async def test_questions_mode_waits_for_wake_word_after_a_statement(cfg, tracker, reg, speaker):  # noqa: F811
+    p, groq = _follow_up_pipeline(cfg, tracker, reg, speaker, [text_turn("It's sunny, sir.")],
+                                  ["what's the weather"], follow_up_mode="questions")
+    frames = asyncio.Queue()
+    feed = asyncio.create_task(_talk(frames, p.stt, 0))
+    await p._listen_and_respond(frames)
+    await feed
+    assert not p._wants_follow_up(0)
+    await speaker.close()
+
+
+def test_follow_up_cap_and_off(cfg, tracker, reg, speaker):  # noqa: F811
+    p, _ = _follow_up_pipeline(cfg, tracker, reg, speaker, [], [], follow_up_mode="always", follow_up_max=2)
+    assert p._wants_follow_up(0) and p._wants_follow_up(1) and not p._wants_follow_up(2)
+    p.cfg = __import__("dataclasses").replace(p.cfg, follow_up_mode="off")
+    assert not p._wants_follow_up(0)
