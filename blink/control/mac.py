@@ -1380,6 +1380,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--demo", action="store_true", help="add 2 + 2 in Calculator (presses its buttons)")
     ap.add_argument("--job", metavar="GOAL", help="run one real screen-control job through Claude Code "
                     "(test only: forces SCREEN_CONTROL on for this run; anything needing a yes is cancelled)")
+    ap.add_argument("--test-limit", type=int, metavar="N", help="with --job: BLINK's daily Claude Code soft "
+                    "limit for this one run (.env is not changed)")
     args = ap.parse_args(argv)
     if not (args.check or args.inspect or args.demo or args.job):
         args.check = True
@@ -1396,7 +1398,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.inspect or args.demo or args.job:
             return 2
     if args.job:
-        return _run_job(args.job)
+        return _run_job(args.job, args.test_limit)
     if args.demo:
         print("\nDemo: 2 + 2 in Calculator. Move the mouse to stop it.\n")
         return demo()
@@ -1418,17 +1420,22 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def _run_job(goal: str) -> int:
+def _run_job(goal: str, test_limit: int | None = None) -> int:
     import asyncio
     import dataclasses
     from blink.config import settings
     from blink.control import session
+    from blink.cost.tracker import CostTracker
     cfg = dataclasses.replace(settings, screen_control=True)
+    tracker = None
+    if test_limit:
+        cfg = dataclasses.replace(cfg, claude_code_daily_soft_limit=test_limit)
+        tracker = CostTracker(cfg=cfg)
     print(f"\nJob: {goal}\n(move the mouse to stop it)\n", flush=True)
 
     async def go():
         started = time.monotonic()
-        r = await session.operate(goal, cfg)
+        r = await session.operate(goal, cfg, tracker=tracker)
         if r.kind == "confirm":
             print(f"Needs a yes: {r.question}\n(no one to answer here: cancelling)")
             await session.cancel_current("cancelled by the test runner")

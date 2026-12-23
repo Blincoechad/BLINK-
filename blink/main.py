@@ -134,6 +134,13 @@ class Blink:
         lines.append(f"Brains available: {', '.join(brains) or 'NONE'} (mode: {settings.brain})")
         for m in settings.missing_report():
             lines.append(f"Off: {m}")
+        t = self.agent.tools.get("operate_mac") if hasattr(self.agent.tools, "get") else None
+        if t is not None and t.is_available():
+            apps = ", ".join(settings.screen_control_apps)
+            lines.append(f"Screen control: on (operate_mac available; apps: {apps}; "
+                         f"{settings.screen_control_max_actions} steps / {settings.screen_control_max_seconds} s)")
+        else:
+            lines.append("Screen control: off (SCREEN_CONTROL=off)")
         return lines
 
     # ------------------------------------------------------------------ modes

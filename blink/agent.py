@@ -61,6 +61,15 @@ DISMISS_RE = re.compile(
     re.I,
 )
 
+# Requests to act on the screen ("click the first result", "scroll down", "type hello in the search box").
+SCREEN_CONTROL_RE = re.compile(
+    r"\b(?:click|double[- ]click|right[- ]click|tap|scroll|press (?:the|that|enter|return)|hit (?:the|enter|return)|"
+    r"type (?:in|into|this|that|the|\w+ (?:in|into))|fill (?:in|out)|select the|choose the|pick the|check the box|"
+    r"open the (?:first|second|third|last|top|next) (?:result|link|one|tab)|first result|next page|go back a page|"
+    r"switch (?:\w+ )?to (?:\w+ )?view|in (?:safari|chrome|google chrome)\b)",
+    re.I,
+)
+
 NEGATION_RE = re.compile(r"\b(no|not|don'?t|wait|hold on|stop|cancel|never)\b", re.I)
 
 # Keyword -> tool categories. Sending only relevant tools keeps each Groq request small
@@ -165,6 +174,10 @@ class Agent:
 
     async def system_prompt(self, user_text: str) -> str:
         parts = [self.persona(), await self.context.build()]
+        if self._screen_control_turn(user_text):
+            parts.append("# This request\nHe wants something done on his screen. Call operate_mac with his words "
+                         "as the goal (add the app or site he means, if it's clear from the conversation), unless "
+                         "one direct tool does the whole thing. Don't say you can't click or scroll: you can.")
         if self.memory_retriever:
             try:
                 mem = await self.memory_retriever(user_text)
@@ -254,7 +267,7 @@ class Agent:
                     return result
 
         # 3b. "on my screen, ..." -> look at the monitors
-        if self.screen_reader and is_screen_question(text):
+        if self.screen_reader and is_screen_question(text) and not self._screen_control_turn(text):
             await self._answer_from_screen(text, say, result)
             self._finish(result, started, stt_ms, text)
             return result
@@ -467,6 +480,13 @@ class Agent:
             self.state.error(err or "tool failed")
         self.conversation.add_assistant(line)
         await say(line)
+
+    def _screen_control_turn(self, text: str) -> bool:
+        """'Click the first result', 'scroll down on my screen': acting on the screen, not asking about it."""
+        if not SCREEN_CONTROL_RE.search(text):
+            return False
+        t = self.tools.get("operate_mac") if hasattr(self.tools, "get") else None
+        return bool(t is not None and t.is_available())
 
     def tools_for(self, categories: set[str]) -> list[dict]:
         names = [n for n, t in self.tools.tools.items() if t.category in categories and t.is_available()]

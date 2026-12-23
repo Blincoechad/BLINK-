@@ -34,7 +34,7 @@ launchctl bootstrap "$DOMAIN" "$PLIST"
 cleanup() { launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true; rm -rf "$OUT"; }
 trap cleanup EXIT
 shown=0
-for _ in $(seq 1 240); do                       # up to 2 minutes
+for _ in $(seq 1 720); do                       # up to 6 minutes (jobs may run 4)
   sleep 0.5
   if [ -f "$OUT/out" ]; then
     total=$(wc -l < "$OUT/out"); if [ "$total" -gt "$shown" ]; then tail -n +$((shown + 1)) "$OUT/out" | head -n $((total - shown)); shown=$total; fi

@@ -230,7 +230,15 @@ class ControlJob:
         self._active_since = self.clock()
         self.monitor.start()
         set_active(self.monitor)
-        args = self._claude_args(resume)
+        try:
+            args = self._claude_args(resume)
+        except Exception as e:                       # BLINK's daily Claude Code limit, not logged in, ...
+            from blink.brain.base import QuotaExceeded
+            await self._finish()
+            if isinstance(e, QuotaExceeded):
+                return JobResult("refused", "I've used today's Claude Code allowance, sir, so I can't work the "
+                                 "screen until it resets.")
+            return JobResult("error", f"I couldn't start Claude Code for that, sir ({e}).")
         try:
             self.proc = await asyncio.create_subprocess_exec(
                 *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,

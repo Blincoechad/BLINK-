@@ -263,7 +263,8 @@ async def test_socket_is_owner_only_and_needs_the_token(tmp_path, ccfg):
 
 
 async def test_one_job_at_a_time_locked_screen_and_off(tmp_path, ccfg, cfg):
-    assert (await session.operate("x", cfg)).kind == "refused"        # SCREEN_CONTROL=off (the default)
+    off = dataclasses.replace(cfg, screen_control=False)
+    assert (await session.operate("x", off)).kind == "refused"        # SCREEN_CONTROL=off (the default)
     rig = Rig(tmp_path, ccfg, calendar(), AppInfo(10, "Calendar"), [{"calls": [{"tool": "read_window"}, {"sleep": 30}]}])
     task = asyncio.create_task(session.operate("look around", ccfg, **rig.kwargs()))
     while not rig.log_path.exists() or not rig.calls():
@@ -395,3 +396,38 @@ async def test_orb_stop_button_ends_a_job_with_voice_off(monkeypatch):
     server = UIServer(app, port=0)
     await server._command(None, {"type": "stop"})
     assert stopped == ["you pressed stop"]
+
+
+async def test_on_screen_requests_go_to_operate_mac_not_the_screen_reader(cfg, tracker, monkeypatch):
+    from blink.tools import screen_control
+    from blink.tools.registry import ToolRegistry, registry
+    from tests.test_agent import make_agent
+    reg = ToolRegistry()
+    reg.register(registry.get("operate_mac"))
+    agent, _, _ = make_agent(cfg, tracker, reg, [])
+    agent.screen_reader = object()
+    monkeypatch.setattr(screen_control.settings, "screen_control", True)
+    assert agent._screen_control_turn("scroll down on my screen")
+    assert agent._screen_control_turn("click the first result")
+    assert not agent._screen_control_turn("on my screen, what's this?")
+    assert "Call operate_mac" in await agent.system_prompt("click the first result")
+    assert "Call operate_mac" not in await agent.system_prompt("what time is it")
+    monkeypatch.setattr(screen_control.settings, "screen_control", False)      # off: vision path as before
+    assert not agent._screen_control_turn("scroll down on my screen")
+
+
+async def test_over_blinks_claude_code_limit_the_job_says_so(tmp_path, ccfg):
+    from blink.brain.base import QuotaExceeded
+    rig = Rig(tmp_path, ccfg, calendar(), AppInfo(10, "Calendar"), [{"calls": []}])
+    kw = rig.kwargs()
+    kw.pop("claude_bin")
+    job_bin = session.ControlJob._bin
+
+    def over(self):
+        raise QuotaExceeded("BLINK's daily Claude Code soft limit reached")
+    session.ControlJob._bin = over
+    try:
+        r = await session.operate("look", ccfg, **kw)
+    finally:
+        session.ControlJob._bin = job_bin
+    assert r.kind == "refused" and "allowance" in r.text and session.current() is None
