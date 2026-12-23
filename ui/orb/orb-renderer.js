@@ -16,6 +16,7 @@
   const CYAN = [79, 216, 255];
   const AMBER = [255, 176, 32];
   const RED = [255, 59, 78];
+  const GREEN = [60, 255, 190];      // controlling the Mac
   const TAU = Math.PI * 2;
 
   const lerp = (a, b, t) => a + (b - a) * t;
@@ -29,6 +30,7 @@
     thinking:  { spin: 2.40, tight: 0.86, glow: 0.90, particles: 1.00, breathe: 0, trail: 1 },
     speaking:  { spin: 0.70, tight: 1.00, glow: 1.00, particles: 0.90, breathe: 0, trail: 0 },
     error:     { spin: 0.30, tight: 1.00, glow: 1.00, particles: 0.60, breathe: 0, trail: 0 },
+    controlling: { spin: 1.20, tight: 0.92, glow: 0.95, particles: 0.80, breathe: 0, trail: 0.6 },
   };
 
   class OrbRenderer {
@@ -39,7 +41,7 @@
       this.mic = 0; this.micSmooth = 0;
       this.voice = 0; this.voiceSmooth = 0;
       this.muted = false; this.mutedMix = 0;
-      this.errorUntil = 0; this.alertMix = 0;
+      this.errorUntil = 0; this.alertMix = 0; this.controlMix = 0;
       this.p = Object.assign({}, STATES.idle);
       this.angle = 0;
       this.ripples = [];
@@ -146,12 +148,13 @@
       const alerting = now < this.errorUntil;
       this.alertMix = lerp(this.alertMix, alerting ? 1 : 0, 1 - Math.pow(alerting ? 1e-6 : 0.01, dt));
       if (!alerting && this.state === 'error') this.state = 'idle';
+      this.controlMix = lerp(this.controlMix, this.state === 'controlling' ? 1 : 0, ease);
 
       this.angle += dt * this.p.spin;
 
       const ctx = this.ctx, R = this.R, cx = R, cy = R;
-      const color = mix(BLUE, AMBER, this.alertMix);
-      const hi = mix(CYAN, [255, 214, 140], this.alertMix);
+      const color = mix(mix(BLUE, GREEN, this.controlMix), AMBER, this.alertMix);
+      const hi = mix(mix(CYAN, [170, 255, 225], this.controlMix), [255, 214, 140], this.alertMix);
 
       // Reactivity
       const breathe = this.p.breathe * (Math.sin(t * 1.6) * 0.5 + 0.5);

@@ -248,11 +248,17 @@ class ControlJob:
         except (FileNotFoundError, PermissionError) as e:
             await self._finish()
             return JobResult("error", f"I couldn't start Claude Code for that, sir ({e}).")
+        _set_state("controlling")
+        from blink.events import bus
+        back_to_controlling = lambda _e, _d: _keep_controlling_state(after_speech=True)   # noqa: E731
+        bus.on("speech_idle", back_to_controlling)
         watchdog = asyncio.create_task(self._watchdog())
         try:
             out, err = await self.proc.communicate(prompt.encode())
         finally:
             watchdog.cancel()
+            bus.off("speech_idle", back_to_controlling)
+            _set_state("thinking")
         self._pause_clock()
         self.monitor.close()
         set_active(None)
@@ -322,6 +328,7 @@ class ControlJob:
                 if self.clock() - paused_at > self.limits.paused_grace:
                     self._kill()
                 continue
+            _keep_controlling_state()
             if self._active_elapsed() >= self.limits.max_seconds and not self.end_reason:
                 self.monitor.stop(f"it ran past {int(self.limits.max_seconds)} seconds")
 
@@ -668,7 +675,40 @@ def _one_line(text: str) -> str:
 
 def _default_controller(policy: Policy, stop: StopMonitor):
     from blink.control.mac import MacController, MacSystem
-    return MacController(MacSystem(), policy, stop)
+    loop = asyncio.get_running_loop()           # actions run in worker threads: emit on BLINK's loop
+    return MacController(MacSystem(), policy, stop, highlight=lambda rect: _emit_highlight(rect, loop))
+
+
+def _emit_highlight(rect: tuple[float, float, float, float], loop: asyncio.AbstractEventLoop | None = None) -> None:
+    """Ring on screen where BLINK is about to click (drawn by the orb app's overlay)."""
+    try:
+        from blink.events import bus
+        x, y, w, h = rect
+        data = {"x": x, "y": y, "w": w, "h": h}
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(bus.emit, "control_highlight", data)
+        else:
+            bus.emit("control_highlight", data)
+    except Exception:
+        pass
+
+
+def _keep_controlling_state(after_speech: bool = False) -> None:
+    """The start line plays while the job runs; once it ends the orb goes back to 'controlling'."""
+    try:
+        from blink.state import State, machine
+        if machine.state in (State.THINKING, State.IDLE) or (after_speech and machine.state == State.SPEAKING):
+            machine.set(State.CONTROLLING)
+    except Exception:
+        pass
+
+
+def _set_state(state: str) -> None:
+    try:
+        from blink.state import machine
+        machine.set(state)
+    except Exception:
+        pass
 
 
 def _emit_active(active: bool) -> None:

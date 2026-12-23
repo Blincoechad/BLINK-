@@ -161,6 +161,49 @@ function setEscWatch(on) {
     globalShortcut.unregister('Escape');
   }
 }
+// ------------------------------------------------------------------ click highlight overlay
+// One transparent, click-through window per display, shown for a moment when BLINK is about to click
+// there and hidden again before the click lands (so it never sits between BLINK and the target).
+const overlays = new Map();     // display id -> BrowserWindow
+let overlayTimer = null;
+
+function overlayFor(display) {
+  let win = overlays.get(display.id);
+  if (win && !win.isDestroyed()) { win.setBounds(display.bounds); return win; }
+  win = new BrowserWindow({
+    ...display.bounds, frame: false, transparent: true, backgroundColor: '#00000000', hasShadow: false,
+    resizable: false, movable: false, minimizable: false, maximizable: false, fullscreenable: false,
+    focusable: false, skipTaskbar: true, show: false, enableLargerThanScreen: true, webPreferences: webPrefs,
+  });
+  win.setIgnoreMouseEvents(true);
+  win.setAlwaysOnTop(true, 'screen-saver');
+  win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  win.loadFile(path.join(__dirname, '..', 'overlay', 'index.html'));
+  win.on('closed', () => overlays.delete(display.id));
+  overlays.set(display.id, win);
+  return win;
+}
+
+function showHighlight(r) {
+  if (![r.x, r.y, r.w, r.h].every(Number.isFinite)) return;
+  const display = screen.getDisplayNearestPoint({ x: Math.round(r.x + r.w / 2), y: Math.round(r.y + r.h / 2) });
+  const win = overlayFor(display);
+  const rel = { x: r.x - display.bounds.x, y: r.y - display.bounds.y, w: r.w, h: r.h };
+  const draw = () => {
+    for (const [id, other] of overlays) if (id !== display.id && !other.isDestroyed()) other.hide();
+    win.webContents.send('blink-command', 'highlight', rel);
+    win.showInactive();
+    clearTimeout(overlayTimer);
+    overlayTimer = setTimeout(() => {                // gone before BLINK clicks (it waits ~450 ms in all)
+      for (const w of overlays.values()) if (!w.isDestroyed()) { w.webContents.send('blink-command', 'clear'); w.hide(); }
+    }, 360);
+  };
+  if (win.webContents.isLoading()) win.webContents.once('did-finish-load', draw); else draw();
+}
+
+// Made ahead of time (hidden), so the first ring of a job shows at once.
+function prepareOverlays() { for (const d of screen.getAllDisplays()) overlayFor(d); }
+ipcMain.on('highlight', (_e, r) => showHighlight(r || {}));
 ipcMain.on('drag-start', () => { if (orbWin) dragOrigin = orbWin.getPosition(); });
 ipcMain.on('drag-move', (_e, dx, dy) => {
   if (orbWin && dragOrigin) orbWin.setPosition(Math.round(dragOrigin[0] + dx), Math.round(dragOrigin[1] + dy));
@@ -189,6 +232,9 @@ if (!app.requestSingleInstanceLock()) {
   app.whenReady().then(() => {
     if (process.platform === 'darwin' && app.dock) app.dock.hide();   // orb-only app; HUD still opens
     createOrb();
+    prepareOverlays();
+    screen.on('display-added', prepareOverlays);
+    screen.on('display-metrics-changed', prepareOverlays);
     if (process.argv.includes('--hud')) openHud();
     if (process.env.BLINK_UI_SNAPSHOT) snapshotForTests(process.env.BLINK_UI_SNAPSHOT);
     const ok = globalShortcut.register(HOTKEY, () => { sendToOrb('ptt'); if (hudWin) hudWin.webContents.send('blink-command', 'ptt'); });

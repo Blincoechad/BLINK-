@@ -36,18 +36,22 @@ def _enabled() -> bool:
     return settings.screen_control
 
 
-@tool("operate_mac", DESCRIPTION, {"goal": {"type": "string", "description": "What to do, in Chad's words"}},
+@tool("operate_mac", DESCRIPTION, {"goal": {"type": "string", "description": "What to do, in Chad's words"},
+                                   "app": {"type": "string", "description": "The app or site, if he named one"}},
       required=["goal"], category="core", private=True, available=_enabled,
       timeout=settings.screen_control_max_seconds + 90,
-      log_args=lambda a: {"goal_len": len(str(a.get("goal", "")))})
-async def operate_mac(goal: str):
+      log_args=lambda a: {"goal_len": len(str(a.get("goal", "")))},
+      start_line="Working the screen now, sir. Move the mouse to stop me.", speaks_result=True)
+async def operate_mac(goal: str, app: str = ""):
     from blink.control import session
+    if app and app.lower() not in goal.lower():
+        goal = f"{goal} (in {app})"
     return _result(await session.operate(goal))
 
 
 @tool("operate_mac_resume", "Continue a paused screen job after Chad said yes.", category="internal",
       risk="confirm", private=True, available=_enabled, timeout=settings.screen_control_max_seconds + 90,
-      readback=lambda a: "Shall I carry on with the screen job, sir?")
+      readback=lambda a: "Shall I carry on with the screen job, sir?", speaks_result=True)
 async def operate_mac_resume():
     from blink.control import session
     return _result(await session.resume_current())

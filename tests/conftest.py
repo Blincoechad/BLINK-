@@ -49,3 +49,10 @@ def _private_actions_log(tmp_path, monkeypatch):
     """Tool executions in tests must not land in the real blink/logs/actions.log."""
     from blink.tools import registry as reg_mod
     monkeypatch.setattr(reg_mod, "ACTIONS_LOG", tmp_path / "actions.log")
+
+
+@pytest.fixture(autouse=True)
+def _never_touch_the_real_usage_db(monkeypatch, tmp_path):
+    """Tests must not count toward BLINK's real daily limits (blink/data/blink.db)."""
+    from blink.cost import tracker as tr
+    monkeypatch.setattr(tr, "_tracker", tr.CostTracker(tmp_path / "global-usage.db"))

@@ -20,6 +20,32 @@
 | `test_memory.py` | SQLite + ChromaDB recall with real local embeddings, de-duplication, forget, keyword fallback |
 | `test_proactive.py` | Calendar 30/10-min alerts, email candidates (private), job status changes, importance filter, quiet hours, hold/resume, briefing |
 | `test_smarthome.py` | Home Assistant lights / plugs / thermostat (fake HA) |
+| `test_control_mac.py` | Screen control eyes: accessibility reader (breadth-first, caps, labels, invisible marks) |
+| `test_control_hands.py` | Coordinates on the real 3-display layout, key parsing, blocked / view-only / `*` apps, spoken-yes rules (Calculator, Finder, unfamiliar apps), password fields, typing only into real text fields, keyboard focus re-checks, mouse/Esc stop, demo |
+| `test_control_web.py` | Safari/Chrome: blocked sites by real domain, address re-checked every step, read-only when unreadable, `javascript:`/`data:`/`file:`, Return in address/search vs other fields, big pages, Chrome's squashed off-screen items, on-screen orders on ordinary articles |
+| `test_control_session.py` | Whole jobs through the real MCP relay + socket with a fake `claude`: yes/resume/changed-screen, sends never run without a yes, hostile text, limits, stand down, socket permissions, redaction, orb state, start/end lines |
+
+Screen-control tests never touch the real Mac, and since 2026-12-23 no test writes to the real usage
+database (`blink/data/blink.db`). Before that, every full run used about 40 of BLINK's daily Claude Code requests.
+
+## Screen control: real checks (run as BLINK's Python)
+```bash
+scripts/inspect_as_blink.sh "Google Chrome"   # what BLINK reads: elements, page address, page text
+scripts/as_blink.sh --demo                     # 2 + 2 in Calculator, no Claude involved
+scripts/as_blink.sh --job "In Safari, open Wikipedia, search for Lakeland, Florida, and read me the first sentence."
+scripts/fake_outbox_server.sh                  # fake Send page on http://127.0.0.1:8765/fake_outbox.html
+```
+`--job` forces screen control on for that one run and cancels anything that needs a yes. Moving the mouse stops it.
+`--test-limit N` raises BLINK's daily Claude Code soft limit for that run only.
+
+Verified on 2026-12-23 (Intel Mac, macOS 26): Safari Wikipedia search + first sentence (7 s); Chrome
+search, scroll and open a link (10 s); Dictionary, never on the list (8 s); chase.com refused at the
+address; fake Send paused for a yes; through BLINK itself: Calendar week/month view, Calculator 12 + 34
+with the green ring and the orb's "controlling" state.
+
+Not verified yet: Esc and "stand down" during a real job (tests only); a mouse-coordinate click (screenshot
+x/y) with the overlay showing, since every real click so far pressed accessibility elements; Firefox (it
+exposes little to accessibility); any messaging app (deliberately not tried).
 
 ## Built-in benchmarks & previews
 ```bash
@@ -71,6 +97,13 @@ Start with `./run_blink.sh` unless noted. Tick as you go.
 - [ ] *"Start the dev server for test site"* → URL spoken; *"stop it"*
 - [ ] *"Have Claude add a contact form to test site"* → BLINK announces when Claude Code finishes
 - [ ] *"Delete the test site folder"* → read-back → yes → it's in the Trash
+
+### Screen control (voice)
+- [ ] "Blink, switch Calendar to week view": one line at the start, a green ring on Week, orb shows "Controlling your Mac", one line at the end.
+- [ ] "Blink, click the first result" with a search open in Safari or Chrome.
+- [ ] Move the mouse during a job: stops within half a second. Same for "stand down" and Esc.
+- [ ] "Blink, type my password into this page" / "open System Settings and turn off Wi-Fi": refused.
+- [ ] Fake Send page (`scripts/fake_outbox_server.sh`): BLINK asks before Send. Say no, then try again and say yes.
 
 ### Orb & HUD
 - [ ] Orb sits bottom-right, ~2 in × 2 in, always on top, transparent around the sphere

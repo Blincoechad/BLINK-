@@ -15,6 +15,7 @@ contextBridge.exposeInMainWorld('blink', {
   openEnv: () => ipcRenderer.send('open-env'),
   setMutedMenu: (m) => ipcRenderer.send('set-muted-menu', !!m),
   uiCommand: (cmd) => ipcRenderer.send('ui-command', String(cmd)),
+  highlight: (r) => ipcRenderer.send('highlight', { x: Number(r.x), y: Number(r.y), w: Number(r.w), h: Number(r.h) }),
   dragStart: () => ipcRenderer.send('drag-start'),
   dragMove: (dx, dy) => ipcRenderer.send('drag-move', Number(dx), Number(dy)),
   dragEnd: () => ipcRenderer.send('drag-end'),

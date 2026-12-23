@@ -885,8 +885,10 @@ class MacController:
     """
 
     def __init__(self, system: Any, policy: Any, stop: Any, shots_dir: Any = None, max_px: int = 1600,
-                 settle: float = 0.35, sleep: Any = time.sleep, action_log: Any = None) -> None:
+                 settle: float = 0.35, sleep: Any = time.sleep, action_log: Any = None, highlight: Any = None,
+                 highlight_wait: float = 0.45) -> None:
         from pathlib import Path
+        self.highlight, self.highlight_wait = highlight, highlight_wait
         self.sys, self.policy, self.stop = system, policy, stop
         self.shots_dir = Path(shots_dir) if shots_dir else Path(__file__).resolve().parents[1] / "data" / "control"
         self.max_px, self.settle, self.sleep = max_px, settle, sleep
@@ -1012,6 +1014,7 @@ class MacController:
                 return self._done(name, args, err)
             if not el.enabled:
                 return self._done(name, args, ActionResult(False, f"[{element}] is disabled."))
+            self._show_target(el)
             if not double and "AXPress" in el.actions and self.sys.press(el.ref):
                 return self._after(name, args, f"Pressed [{element}] {_quote(el.label or el.role)}.")
             if el.center is None:
@@ -1027,6 +1030,10 @@ class MacController:
         refused = self._guard_point(px, py)
         if refused:
             return self._done(name, args, refused)
+        if element is None and self._show_target((px - 18, py - 18, 36, 36)):
+            refused = self._guard_point(px, py)       # the overlay is gone again: check what's there once more
+            if refused:
+                return self._done(name, args, refused)
         self.stop.check()
         dialog = self.sys.system_dialog()
         if dialog:
@@ -1096,6 +1103,7 @@ class MacController:
             if el.role not in TYPABLE_ROLES:
                 return self._done("type_text", args, ActionResult(
                     False, f"Refused: [{element}] is a {el.role}, not a text field, so I won't type into it."))
+            self._show_target(el)
             if not self.sys.focus(el.ref) and el.center:
                 cx, cy = el.center
                 refused = self._guard_point(cx, cy)
@@ -1258,6 +1266,24 @@ class MacController:
         return self._after("open_app", args, f"Opened {name}.")
 
     # ------------------------------------------------------------------ helpers
+    def _show_target(self, target: Any) -> bool:
+        """Flash a ring where BLINK is about to act, then give it time to fade before acting."""
+        if self.highlight is None:
+            return False
+        if isinstance(target, Element):
+            if not target.position or not target.size:
+                return False
+            target = (*target.position, *target.size)
+        try:
+            self.highlight(tuple(float(v) for v in target))
+        except Exception:
+            return False
+        end = time.monotonic() + self.highlight_wait
+        while time.monotonic() < end:
+            self.stop.check()
+            self.sleep(min(0.05, max(0.0, end - time.monotonic())))
+        return True
+
     def _element(self, index: int, label: str | None = None) -> tuple[Element | None, ActionResult | None]:
         snap = self.snapshot
         el = next((e for e in snap.elements if e.index == index), None) if snap else None

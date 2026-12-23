@@ -358,6 +358,7 @@ class Speaker:
         if self._pending == 0:
             self._idle.set()
             self.bus.emit("voice_level", {"level": 0.0})
+            self.bus.emit("speech_idle", {})        # nothing left to say (a running screen job takes the orb back)
 
     async def _synth_loop(self) -> None:
         while True:

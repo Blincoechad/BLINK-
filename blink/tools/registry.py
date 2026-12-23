@@ -49,6 +49,8 @@ class Tool:
     category: str = "general"
     timeout: float = 30.0
     log_args: Callable[[dict], dict] | None = None   # what logs and traces may record about the arguments
+    start_line: str = ""          # said aloud as the tool starts (slow tools: "Working the screen now")
+    speaks_result: bool = False   # its result's "spoken" line ends the turn (no extra brain round)
 
     def safe_args(self, args: dict) -> dict:
         if self.log_args:
@@ -163,7 +165,7 @@ def tool(name: str, description: str, params: dict | None = None, required: list
          risk: str = "safe", private: bool = False, readback: Callable[[dict], str] | None = None,
          confirm_if: Callable[[dict], Any] | None = None, available: Callable[[], bool] | None = None,
          category: str = "general", timeout: float = 30.0, reg: ToolRegistry | None = None,
-         log_args: Callable[[dict], dict] | None = None):
+         log_args: Callable[[dict], dict] | None = None, start_line: str = "", speaks_result: bool = False):
     """Decorator that registers a function as a BLINK tool."""
     def wrap(fn):
         (reg or registry).register(Tool(
@@ -171,6 +173,7 @@ def tool(name: str, description: str, params: dict | None = None, required: list
             parameters={"type": "object", "properties": params or {}, "required": required or []},
             func=fn, risk=risk, private=private, readback=readback, confirm_if=confirm_if,
             available=available, category=category, timeout=timeout, log_args=log_args,
+            start_line=start_line, speaks_result=speaks_result,
         ))
         return fn
     return wrap

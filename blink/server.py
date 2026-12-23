@@ -30,7 +30,8 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("blink.server")
 
-FORWARDED = ("state", "mic_level", "voice_level", "transcript", "status", "alert", "confirm_request", "ui_command")
+FORWARDED = ("state", "mic_level", "voice_level", "transcript", "status", "alert", "confirm_request", "ui_command",
+             "control_highlight")
 STATUS_EVERY_S = 60
 
 
@@ -56,6 +57,16 @@ class UIServer:
 
     def broadcast(self, msg: dict) -> None:
         if not self.clients:
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        loop = getattr(self, "_loop", None)
+        if loop is not None and running is not loop:
+            # From a worker thread (a screen-control job's highlight or Esc pause): hand it to the server's loop.
+            if loop.is_running():
+                loop.call_soon_threadsafe(self.broadcast, msg)
             return
         payload = json.dumps(msg, default=str)
         for ws in list(self.clients):
@@ -159,6 +170,7 @@ class UIServer:
     async def run(self, stop: asyncio.Event) -> None:
         import websockets
         self._stop = stop
+        self._loop = asyncio.get_running_loop()
         async with websockets.serve(self._handle, self.host, self.port, max_size=2**20):
             log.info("UI server on ws://%s:%d", self.host, self.port)
             ticker = asyncio.create_task(self._periodic(stop))

@@ -300,6 +300,7 @@ class Agent:
 
         wants_action = bool(ACTION_REQUEST_RE.search(text))
         nudged = False
+        started_lines: set[str] = set()
         for _round in range(MAX_TOOL_ROUNDS):
             splitter = SentenceSplitter()
             text_out, calls = "", []
@@ -376,6 +377,9 @@ class Agent:
                     return
                 self.bus.emit("status", {"panel": "activity", "text": f"Running {call['name']}"})
                 trace.mark("tool_call", tool=call["name"], args=self._trace_args(call))
+                if tool and tool.start_line and tool.start_line not in started_lines:
+                    started_lines.add(tool.start_line)          # once per turn, even if the brain retries
+                    await say(tool.start_line)
                 outcome = await self.tools.execute(call["name"], call["arguments"])
                 trace.mark("tool_result", tool=call["name"], ok=outcome.ok,
                            result="[private]" if outcome.private else outcome.content)
@@ -392,6 +396,12 @@ class Agent:
                 self.conversation.add_tool_result(call["id"], call["name"], outcome.content, private=outcome.private)
                 if outcome.private and route == "fast":
                     route = "private"   # private data must not go back to Groq
+                if tool and tool.speaks_result and outcome.spoken and call is calls[-1]:
+                    # A finished job already says what happened in one line: say it and end the turn.
+                    self.conversation.add({"role": "assistant", "content": outcome.spoken,
+                                           "private": outcome.private})
+                    await say(outcome.spoken)
+                    return
             # loop: let the brain read the tool results and answer
         await say("I've gone round in circles on that one, sir. Could you rephrase?")
 

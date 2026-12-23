@@ -67,6 +67,25 @@
 - **Voice check:** `scripts/voice_check.py` walks through the 20 commands with the real BLINK running and scores each turn (wake missed / bad transcript / fallback / no tool / wrong tool / wrong path / slow). Clips are saved only while the script runs (flag file), kept in `tests/voice_clips/labeled/` (gitignored), and unlabelled room audio is deleted at the end.
 - **Regression test:** `tests/test_voice_clips.py` re-runs wake + STT on those clips and fails if the wake rate or word accuracy drops below `tests/voice_clips/baseline.json`.
 
+## Screen control (branch `feat/screen-control`, 2026-12-21 to 2026-12-23)
+BLINK operates Mac apps through Claude Code on the subscription (`claude -p` with only BLINK's own MCP tools).
+Every check runs in Python: blocked apps and sites, view-only apps, password fields, spoken yes, limits, stopping.
+- Phase 1, eyes: accessibility reader, `--inspect`. Phase 2, hands: press/click/type/keys/scroll, per-display
+  coordinates, keys sent to the checked app's process, `--demo`. Phase 3, brain: MCP relay → owner-only Unix
+  socket → job runner, pause for a yes and `--resume`, session files deleted, limits, stand-down listener.
+- Part A: `SCREEN_CONTROL_APPS=*` (blocked and view-only still first), stricter yes rules for unfamiliar
+  apps and Finder, typing only into real text fields, 40 steps / 240 s.
+- Part B: Safari and Chrome: page address re-checked before every action, blocked sites by real domain,
+  `open_url` (new tab) and `read_text`, Chrome accessibility switched on, narrower on-screen-orders check.
+- Part C: orb Stop works with voice off; the stand-down listener restarts after a crash.
+- Part D: on in `.env` (`SCREEN_CONTROL=on`, `SCREEN_CONTROL_APPS=*`); "click the first result" and "scroll down"
+  go to `operate_mac`; the startup log says "Screen control: on (operate_mac available ...)".
+- Part E: real checks; see docs/TESTING.md → "Screen control: real checks".
+- Phase 4: orb state "Controlling your Mac" (green), a ring where BLINK is about to click (click-through overlay
+  per display, hidden before the click lands), one line at the start and the job's own line at the end.
+- Found and fixed: screen-control tests were writing fake usage into the real `blink.db`, using up BLINK's daily
+  Claude Code soft limit (185 fake rows removed on 2026-12-23; backup kept in the session scratchpad).
+
 ## Needs Chad to verify
 Full checklist: `docs/TESTING.md` → "Manual checklist". The main items:
 1. **Permissions** (docs/PERMISSIONS.md, docs/LAUNCH_AT_LOGIN.md): BLINK runs from the LaunchAgent, so grant them to **Python.app** (path in LAUNCH_AT_LOGIN.md), not Terminal. Microphone ✅. Still to do: Accessibility, iCloud Drive (answer the prompt), Automation (Messages / Contacts / System Events / Finder, asked on first use), Full Disk Access (reading texts), Screen Recording (screenshots).
@@ -92,3 +111,6 @@ Full checklist: `docs/TESTING.md` → "Manual checklist". The main items:
 - `place_call` may need one click on macOS's **Call** prompt (Apple's rule for `tel://`).
 - Brightness without `brew install brightness` uses key presses (16 steps).
 - Google OAuth in "Testing" mode expires every 7 days unless you publish the app (README explains).
+- Screen control: apps that expose little to accessibility (some Electron apps, games, Firefox) fall back to
+  screenshots and x/y clicks, which are slower and less reliable. Each job uses Claude Code requests, which count
+  toward `CLAUDE_CODE_DAILY_SOFT_LIMIT`. The on-screen-orders check is a tripwire, not the defence.

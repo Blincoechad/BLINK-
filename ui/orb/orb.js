@@ -17,7 +17,9 @@
   let muted = false;
   let captionTimer;
 
-  const LABELS = { listening: 'Listening', thinking: 'Thinking', speaking: '', error: 'Alert' };
+  const LABELS = { listening: 'Listening', thinking: 'Thinking', speaking: '', error: 'Alert',
+                   controlling: 'Controlling your Mac' };
+  const STICKY = { listening: 1, thinking: 1, controlling: 1 };   // captions that stay until the state changes
 
   function activity() { lastActivity = Date.now(); wrap.classList.remove('dim'); }
   function showCaption(text, ms = 1800) {
@@ -37,12 +39,13 @@
     orb.setState(m.state);
     if (m.muted !== undefined) setMuted(m.muted);
     if (m.state !== 'idle') activity();
-    showCaption(LABELS[m.state] || '', m.state === 'listening' || m.state === 'thinking' ? 0 : 1500);
+    showCaption(LABELS[m.state] || '', STICKY[m.state] ? 0 : 1500);
   });
   sock.on('mic_level', (m) => orb.setMicLevel(m.level));
   sock.on('voice_level', (m) => orb.setVoiceLevel(m.level));
   sock.on('alert', (m) => { orb.setState('error'); activity(); showCaption(m.level === 'info' ? 'Notice' : 'Alert'); });
   sock.on('ui_command', (m) => { if (api.uiCommand) api.uiCommand(m.command); });
+  sock.on('control_highlight', (m) => { if (api.highlight) api.highlight(m); });
 
   function setMuted(m) { muted = m; orb.setMuted(m); if (api.setMutedMenu) api.setMutedMenu(m); }
 

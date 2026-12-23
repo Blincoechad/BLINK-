@@ -1,5 +1,5 @@
 """
-BLINK's top-level state machine: idle | listening | thinking | speaking | error.
+BLINK's top-level state machine: idle | listening | thinking | speaking | controlling | error.
 
 The orb animates from these states, so every change is broadcast on the event bus.
 """
@@ -16,6 +16,7 @@ class State(str, enum.Enum):
     LISTENING = "listening"
     THINKING = "thinking"
     SPEAKING = "speaking"
+    CONTROLLING = "controlling"     # operating apps on his screen (blink/control)
     ERROR = "error"
 
 

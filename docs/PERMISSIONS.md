@@ -53,6 +53,19 @@ BLINK only ever opens `chat.db` **read-only**, and text contents are treated as 
 
 Without it, macOS hands back only the wallpaper and menu bar, and BLINK says it can't see your windows.
 
+## 7. Screen control (BLINK operating apps: "click the first result", "switch Calendar to week view")
+Uses **Accessibility** (section 2) to read and press controls and **Screen Recording** (section 6) for the
+occasional screenshot, both for **Python.app**, the LaunchAgent's Python, not Terminal and not bash.
+- macOS checks the *responsible* process. Under launchd that is the job's executable, so the LaunchAgent must
+  run Python directly (`run_blink.sh` execs it). A bash executable has no permission and screenshots fail with
+  "could not create image".
+- Check as BLINK sees it: `scripts/inspect_as_blink.sh Calculator` (prints both permissions, then the window).
+- Chrome, Edge and Brave expose web pages only after BLINK switches on their accessibility
+  (`AXManualAccessibility`). No extra permission is needed.
+- Esc stops a job through the orb's global shortcut (no Input Monitoring). Moving the mouse and "stand down"
+  work without the orb.
+- Off switch: `SCREEN_CONTROL=off` in `.env`, then restart BLINK.
+
 ---
 
 ## iPhone calls & texts (Continuity)

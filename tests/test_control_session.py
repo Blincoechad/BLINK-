@@ -53,7 +53,10 @@ class Rig:
                              action_log=lambda n, a, r: self.logged.append((n, a, r.ok)))
 
     def kwargs(self):
-        return dict(controller_factory=self.factory, claude_bin=str(self.bin), projects_root=self.projects)
+        from blink.cost.tracker import CostTracker
+        self.tracker = getattr(self, "tracker", None) or CostTracker(self.tmp / "usage.db", self.cfg)
+        return dict(controller_factory=self.factory, claude_bin=str(self.bin), projects_root=self.projects,
+                    tracker=self.tracker)
 
     def calls(self):
         return [json.loads(line) for line in self.log_path.read_text().splitlines() if '"tool"' in line]
@@ -431,3 +434,112 @@ async def test_over_blinks_claude_code_limit_the_job_says_so(tmp_path, ccfg):
     finally:
         session.ControlJob._bin = job_bin
     assert r.kind == "refused" and "allowance" in r.text and session.current() is None
+
+
+# ---------------------------------------------------------------------------- Phase 4: feel
+def test_highlight_shows_where_it_will_click_before_clicking():
+    from blink.control.safety import Policy as P
+    from tests.test_control_hands import Monitor
+    shown = []
+    s = __import__("tests.test_control_hands", fromlist=["FakeSystem"]).FakeSystem(calendar(), AppInfo(10, "Calendar"))
+    stop = Monitor(s)
+    stop._expected = s.mouse
+    c = MacController(s, P(["Calendar"]), stop, settle=0, sleep=lambda t: None,
+                      action_log=lambda *a: None, highlight=lambda r: shown.append((r, list(s.events))),
+                      highlight_wait=0.01)
+    c.read()
+    week = next(e for e in c.snapshot.elements if e.label == "Week")
+    assert c.click(element=week.index).ok
+    rect, events_before = shown[0]
+    assert rect == (1454.0, 246.0, 60.0, 36.0) and events_before == []      # shown first, then pressed
+    assert s.events == [("press", "Week")]
+
+
+async def test_job_sets_the_controlling_state(tmp_path, ccfg):
+    from blink.events import bus
+    seen = []
+    listener = lambda e, d: seen.append(d.get("state"))                      # noqa: E731
+    bus.on("state", listener)
+    try:
+        rig = Rig(tmp_path, ccfg, calendar(), AppInfo(10, "Calendar"), [{"calls": [{"tool": "read_window"}]}])
+        await session.operate("look", ccfg, **rig.kwargs())
+    finally:
+        bus.off("state", listener)
+    assert "controlling" in seen and seen.index("controlling") < len(seen) - 1 and seen[-1] == "thinking"
+
+
+async def test_one_line_at_the_start_and_one_at_the_end(cfg, tracker, monkeypatch):
+    from blink.tools import screen_control
+    from blink.tools.registry import ToolRegistry, registry
+    from tests.fakes import tool_turn
+    from tests.test_agent import Spoken, make_agent
+    monkeypatch.setattr(screen_control.settings, "screen_control", True)
+
+    async def operate(goal):
+        return session.JobResult("done", "Calendar's on week view.")
+    monkeypatch.setattr(session, "operate", operate)
+    reg = ToolRegistry()
+    reg.register(registry.get("operate_mac"))
+    agent, _, cc = make_agent(cfg, tracker, reg, [tool_turn("operate_mac", {"goal": "switch Calendar to week view"})])
+    out = Spoken()
+    await agent.handle("switch Calendar to week view", out)
+    assert out[-2:] == ["Working the screen now, sir. Move the mouse to stop me.", "Calendar's on week view."]
+
+
+async def test_ui_broadcast_from_a_worker_thread_reaches_the_loop():
+    from types import SimpleNamespace
+    from blink.server import UIServer
+    server = UIServer(SimpleNamespace(voice=None, agent=None), port=0)
+    server._loop = asyncio.get_running_loop()
+    sent = []
+
+    async def send(ws, payload):
+        sent.append(json.loads(payload))
+    server._send = send
+    server.clients = {object()}
+    await asyncio.to_thread(server.broadcast, {"type": "control_highlight", "x": 1})
+    for _ in range(20):
+        await asyncio.sleep(0.01)
+    assert sent == [{"type": "control_highlight", "x": 1}]
+
+
+async def test_operate_mac_takes_an_app_and_says_the_start_line_once(cfg, tracker, monkeypatch):
+    from blink.tools import screen_control
+    from blink.tools.registry import ToolRegistry, registry
+    from tests.fakes import tool_turn
+    from tests.test_agent import Spoken, make_agent
+    monkeypatch.setattr(screen_control.settings, "screen_control", True)
+    goals = []
+
+    async def operate(goal):
+        goals.append(goal)
+        return session.JobResult("error", "Hmm.") if len(goals) == 1 else session.JobResult("done", "Done it.")
+    monkeypatch.setattr(session, "operate", operate)
+    reg = ToolRegistry()
+    reg.register(registry.get("operate_mac"))
+    agent, _, _ = make_agent(cfg, tracker, reg, [tool_turn("operate_mac", {"goal": "week view", "app": "Calendar"}),
+                                                 tool_turn("operate_mac", {"goal": "switch Calendar to week view"})])
+    out = Spoken()
+    await agent.handle("switch Calendar to week view", out)
+    assert goals[0] == "week view (in Calendar)"
+    assert out.count("Working the screen now, sir. Move the mouse to stop me.") == 1
+
+
+async def test_orb_returns_to_controlling_when_the_start_line_ends(tmp_path, ccfg):
+    from blink.events import bus
+    from blink.state import State, machine
+    seen = []
+    listener = lambda e, d: seen.append(d.get("state"))                      # noqa: E731
+    bus.on("state", listener)
+    rig = Rig(tmp_path, ccfg, calendar(), AppInfo(10, "Calendar"), [{"calls": [{"tool": "read_window"}, {"sleep": 1}]}])
+    task = asyncio.create_task(session.operate("look", ccfg, **rig.kwargs()))
+    try:
+        while "controlling" not in seen:
+            await asyncio.sleep(0.02)
+        machine.set(State.SPEAKING)              # the start line plays...
+        bus.emit("speech_idle", {})              # ...and finishes
+        assert machine.state == State.CONTROLLING
+        await task
+    finally:
+        bus.off("state", listener)
+    assert seen[-1] == "thinking"

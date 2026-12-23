@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<!-- Click-through overlay, one per display, shown only for a moment while BLINK operates the Mac:
+     a ring where it is about to click. Draws nothing else and takes no input. -->
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'">
+<style>
+  html, body { margin: 0; width: 100%; height: 100%; background: transparent; overflow: hidden; pointer-events: none; }
+  .ring { position: absolute; box-sizing: border-box; border: 3px solid rgba(60, 255, 190, 0.95);
+          border-radius: 10px; box-shadow: 0 0 18px rgba(60, 255, 190, 0.8), inset 0 0 12px rgba(60, 255, 190, 0.35);
+          animation: pop 380ms ease-out forwards; }
+  @keyframes pop { 0% { transform: scale(1.6); opacity: 0; } 35% { transform: scale(1); opacity: 1; }
+                   100% { transform: scale(1); opacity: 0.9; } }
+</style>
+</head>
+<body>
+<script>
+  (function () {
+    const api = window.blink || {};
+    let ring = null;
+    function show(r) {
+      if (ring) ring.remove();
+      ring = document.createElement('div');
+      ring.className = 'ring';
+      const pad = 6, w = Math.max(24, r.w + pad * 2), h = Math.max(24, r.h + pad * 2);
+      ring.style.left = (r.x + r.w / 2 - w / 2) + 'px';
+      ring.style.top = (r.y + r.h / 2 - h / 2) + 'px';
+      ring.style.width = w + 'px';
+      ring.style.height = h + 'px';
+      document.body.appendChild(ring);
+    }
+    if (api.onCommand) api.onCommand((cmd, arg) => {
+      if (cmd === 'highlight' && arg) show(arg);
+      if (cmd === 'clear' && ring) { ring.remove(); ring = null; }
+    });
+  })();
+</script>
+</body>
+</html>

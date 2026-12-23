@@ -30,7 +30,8 @@
   });
 
   // ---------------------------------------------------------------- state
-  const STATE_LABEL = { idle: 'Idle', listening: 'Listening', thinking: 'Thinking', speaking: 'Speaking', error: 'Alert' };
+  const STATE_LABEL = { idle: 'Idle', listening: 'Listening', thinking: 'Thinking', speaking: 'Speaking', error: 'Alert',
+                        controlling: 'Controlling your Mac' };
   function setState(s) {
     orb.setState(s);
     $('orb-state').textContent = STATE_LABEL[s] || s;
