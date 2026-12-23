@@ -195,7 +195,7 @@ def read_window(backend: Backend, app: AppInfo | None = None, limits: Limits | N
         role = str(a.get("AXRole") or "")
         subrole = str(a.get("AXSubrole") or "")
         secure = subrole in SECURE_SUBROLES
-        if el is not win and view and not _overlaps(_rect(a), view):
+        if el is not win and ((view and not _overlaps(_rect(a), view)) or _squashed(a)):
             continue                            # off screen (scrolled away): skip it and everything inside
         if role == "AXWebArea" and not snap.url:
             snap.url = _text(backend.attrs(el, ["AXURL"]).get("AXURL"), 2000)
@@ -241,6 +241,12 @@ def _rect(a: dict) -> tuple[float, float, float, float] | None:
     return (pos[0], pos[1], pos[0] + size[0], pos[1] + size[1])
 
 
+def _squashed(a: dict) -> bool:
+    """Chrome pins off-screen elements to the viewport edge with a 1-point height or width."""
+    size = _pair(a.get("AXSize"))
+    return bool(size) and 0 < min(size) <= 1.5
+
+
 def _overlaps(r: tuple | None, view: tuple) -> bool:
     if r is None:
         return True                       # no frame (many containers): can't tell, so keep it
@@ -280,7 +286,7 @@ def read_text(backend: Backend, app: AppInfo | None = None, max_chars: int = 300
         el = stack.pop()
         visited += 1
         a = backend.attrs(el, ["AXRole", "AXSubrole", "AXValue", "AXTitle", "AXPosition", "AXSize"])
-        if view and el is not root and not _overlaps(_rect(a), view):
+        if el is not root and ((view and not _overlaps(_rect(a), view)) or _squashed(a)):
             continue
         role = a.get("AXRole")
         if a.get("AXSubrole") in SECURE_SUBROLES:
@@ -292,6 +298,9 @@ def read_text(backend: Backend, app: AppInfo | None = None, max_chars: int = 300
                 size += len(t) + 1
         stack.extend(reversed(backend.children(el)))
     text = " ".join(out)
+    if root is win and app is not None and app.name.lower() in (
+            "safari", "google chrome", "chrome", "microsoft edge", "brave browser", "firefox", "arc"):
+        note = (note + "; " if note else "") + "the page's content wasn't readable yet: wait a moment and read again"
     return text[:max_chars], note
 
 
@@ -460,7 +469,22 @@ class MacBackend:
         done.add(app.pid)
         if AX.AXUIElementSetAttributeValue(app_el, "AXManualAccessibility", True) != AX.kAXErrorSuccess:
             AX.AXUIElementSetAttributeValue(app_el, "AXEnhancedUserInterface", True)
-        time.sleep(0.3)                          # it builds the tree asynchronously
+        # It builds the tree asynchronously: wait (up to 2 s) until a web page shows up in it.
+        for _ in range(20):
+            time.sleep(0.1)
+            err, win = AX.AXUIElementCopyAttributeValue(app_el, "AXFocusedWindow", None)
+            if err == AX.kAXErrorSuccess and win is not None and self._has_web_area(win):
+                break
+
+    def _has_web_area(self, win: Any, max_nodes: int = 300) -> bool:
+        queue, seen = deque([win]), 0
+        while queue and seen < max_nodes:
+            el = queue.popleft()
+            seen += 1
+            if self.attrs(el, ["AXRole"]).get("AXRole") == "AXWebArea":
+                return True
+            queue.extend(self.children(el))
+        return False
 
     def window(self, app: AppInfo) -> Any:
         AX = self.AX
@@ -876,13 +900,19 @@ class MacController:
         """Read the window and keep each control's number stable across re-reads, so a number the model
         saw a step ago can't silently point at a different button when rows appear or disappear."""
         snap = read_window(self.sys)
+        seen, unique = set(), []
         for e in snap.elements:
             pos = (round(e.position[0] / 6), round(e.position[1] / 6)) if e.position else None
             key = (snap.app.pid if snap.app else 0, e.role, e.label, pos)
+            if key in seen:
+                continue                       # the same control listed twice (Chrome does this): keep one
+            seen.add(key)
+            unique.append(e)
             if key not in self._numbers:
                 self._numbers[key] = self._next_number
                 self._next_number += 1
             e.index = self._numbers[key]
+        snap.elements = unique
         self.snapshot = snap
         return snap
 
@@ -1416,6 +1446,12 @@ def main(argv: list[str] | None = None) -> int:
         print()
         print(snap.text())
         print(f"\n({len(snap.elements)} elements in {snap.seconds:.2f} s)")
+        if snap.app is not None:
+            t0 = time.monotonic()
+            text, note = read_text(backend, snap.app)
+            print(f"\nPage address: {page_url(backend, snap.app) or '(none)'}")
+            print(f"Text reader ({time.monotonic() - t0:.2f} s, {len(text)} chars{'; ' + note if note else ''}):\n"
+                  f"{text[:400]}")
         return 0 if not snap.error else 1
     return 0
 

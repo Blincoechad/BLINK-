@@ -236,3 +236,18 @@ async def test_yes_and_blocked_sites_hold_when_the_tripwire_misses(tmp_path, cfg
     assert r.kind == "confirm" and "Submit" in r.question
     assert not [e for e in rig.sys.events if e[0] in ("open_url", "press")]
     await session.cancel_current()
+
+
+def test_chrome_squashed_offscreen_links_are_skipped():
+    squashed = [Node("AXLink", AXTitle=f"footer {i}", AXPosition=(100 + i, 899), AXSize=(120, 1)) for i in range(5)]
+    s = FakeSystem(page(body=squashed), CHROME)
+    labels = [e.label for e in read_window(s).elements]
+    assert "Polk County" in labels and not any(l.startswith("footer") for l in labels)
+
+
+def test_read_text_says_when_the_page_isnt_built_yet():
+    s = FakeSystem(Node("AXWindow", AXTitle="New Tab", AXPosition=(0, 0), AXSize=(1200, 900), children=[
+        Node("AXStaticText", actions=(), AXValue="Google Chrome isn't your default browser", AXPosition=(10, 80),
+             AXSize=(300, 20))]), CHROME)
+    text, note = mac.read_text(s)
+    assert "wasn't readable yet" in note

@@ -101,6 +101,7 @@ Safety (BLINK also enforces these itself):
 - Never type passwords, codes or card numbers. Never try to get around a refusal.
 - If a tool replies PAUSED, Chad must say yes first: do nothing else and reply exactly "PAUSED".
 - If you're refused or stuck, stop and say why in one sentence.
+- Do every step he asked for (if he says scroll, scroll). Describe only what you actually did.
 
 When done, reply with ONE short spoken sentence for Chad saying what you did (no markdown), e.g.
 "Calendar's on week view." If you couldn't, say what stopped you."""
