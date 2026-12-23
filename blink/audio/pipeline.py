@@ -53,6 +53,46 @@ class VoicePipeline:
         self.status: dict = {}
         self.clips = ClipSaver(self.cfg.voice_clips_dir)
         agent.on_kill = self._on_kill
+        self._stand_down_task: asyncio.Task | None = None
+        bus.on("control_job", self._on_control_job)
+
+    # ------------------------------------------------------------------ screen-control jobs
+    def _on_control_job(self, _event: str, data: dict) -> None:
+        """While BLINK operates the Mac, the main loop is busy inside that turn: listen for "stand down" separately."""
+        if data.get("active"):
+            if self.mic_ok and (self._stand_down_task is None or self._stand_down_task.done()):
+                try:
+                    self._stand_down_task = asyncio.get_running_loop().create_task(self._watch_stand_down())
+                except RuntimeError:
+                    pass
+        elif self._stand_down_task is not None:
+            self._stand_down_task.cancel()
+            self._stand_down_task = None
+
+    async def _watch_stand_down(self, frames: asyncio.Queue | None = None) -> bool:
+        """Short utterances only, own mic feed (barge-in keeps its own). True if it stopped the job."""
+        from blink.agent import KILL_RE
+        from blink.control.session import stop_current
+        q = frames if frames is not None else self.mic.subscribe()
+        try:
+            while True:
+                audio = await record_utterance(q, self.vad, silence_ms=500, start_timeout=3600, max_seconds=5,
+                                               noise_tolerance=self.cfg.vad_noise_tolerance)
+                if audio is None or self._overlaps_own_voice(audio):
+                    continue
+                try:
+                    text = await self.stt.transcribe(audio)
+                except Exception:
+                    continue
+                if text and KILL_RE.search(text):
+                    log.info("heard %r during a screen job: stopping it", text)
+                    stop_current("you said stand down")
+                    return True
+        except asyncio.CancelledError:
+            return False
+        finally:
+            if frames is None:
+                self.mic.unsubscribe(q)
 
     # ------------------------------------------------------------------ control
     def trigger_listen(self) -> None:

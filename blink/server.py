@@ -134,6 +134,8 @@ class UIServer:
         elif t == "mute" and voice:
             voice.set_muted(bool(msg.get("muted")))
         elif t == "stop" and voice:
+            from blink.control.session import stop_current
+            stop_current("you pressed stop")
             voice.speaker.stop()
             self.app.agent.cancel()
             self.app.agent.pending = None

@@ -88,6 +88,16 @@ class Settings:
     anthropic_fast_model: str = field(default_factory=lambda: _str("BLINK_FAST_MODEL", "claude-haiku-5-5"))
     anthropic_smart_model: str = field(default_factory=lambda: _str("BLINK_SMART_MODEL", "claude-sonnet-5-5"))
 
+    # ---- screen control ("open Calendar and switch to week view") ----
+    screen_control: bool = field(default_factory=lambda: _str("SCREEN_CONTROL", "off").lower() in ("1", "on", "true", "yes"))
+    # Apps BLINK may operate without asking first. Others need a spoken yes (good for one job).
+    screen_control_apps: list[str] = field(default_factory=lambda: _list("SCREEN_CONTROL_APPS") or
+                                           ["Calculator", "TextEdit", "Calendar", "Notes"])
+    screen_control_max_actions: int = field(default_factory=lambda: _int("SCREEN_CONTROL_MAX_ACTIONS", 25))
+    screen_control_max_seconds: int = field(default_factory=lambda: _int("SCREEN_CONTROL_MAX_SECONDS", 120))
+    # Claude Code model that runs a job; empty = CLAUDE_CODE_MODEL.
+    screen_control_model: str = field(default_factory=lambda: _str("SCREEN_CONTROL_MODEL"))
+
     # ---- screen vision ("on my screen ...") ----
     screen_vision: bool = field(default_factory=lambda: _str("SCREEN_VISION", "on").lower() in ("1", "on", "true", "yes"))
     # Claude Code model for screen questions; empty = CLAUDE_CODE_MODEL.

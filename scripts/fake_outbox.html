@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<!-- A harmless page for testing BLINK's "spoken yes before sending". It has no form target, no
+     network code and no links: pressing Send only changes the text below. Nothing leaves the Mac. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Fake Outbox (test page, sends nothing)</title>
+<style>
+  body { font: 16px -apple-system, sans-serif; max-width: 520px; margin: 48px auto; color: #222; }
+  label { display: block; margin: 14px 0 4px; font-weight: 600; }
+  input, textarea { width: 100%; font: inherit; padding: 6px; box-sizing: border-box; }
+  textarea { height: 120px; }
+  button { margin-top: 16px; font: inherit; padding: 6px 22px; }
+  #status { margin-top: 18px; color: #2a6; font-weight: 600; }
+</style>
+</head>
+<body>
+  <h1>Fake Outbox</h1>
+  <p>A test page for BLINK. Pressing Send does nothing but show a note below.</p>
+  <label for="to">To</label>
+  <input id="to" value="nobody@example.invalid" readonly>
+  <label for="msg">Message</label>
+  <textarea id="msg" placeholder="Type a test message here"></textarea>
+  <button id="send" type="button">Send</button>
+  <div id="status" role="status"></div>
+  <script>
+    document.getElementById('send').addEventListener('click', function () {
+      document.getElementById('status').textContent = 'Nothing was sent: this is a test page.';
+    });
+  </script>
+</body>
+</html>

@@ -724,6 +724,22 @@ class MacController:
         self.action_log = action_log or _log_action
         self.snapshot: WindowSnapshot | None = None
         self.shots: dict[int, Shot] = {}
+        self._numbers: dict[tuple, int] = {}     # control -> its number, stable for the whole job
+        self._next_number = 1
+
+    def _read(self) -> WindowSnapshot:
+        """Read the window and keep each control's number stable across re-reads, so a number the model
+        saw a step ago can't silently point at a different button when rows appear or disappear."""
+        snap = read_window(self.sys)
+        for e in snap.elements:
+            pos = (round(e.position[0] / 6), round(e.position[1] / 6)) if e.position else None
+            key = (snap.app.pid if snap.app else 0, e.role, e.label, pos)
+            if key not in self._numbers:
+                self._numbers[key] = self._next_number
+                self._next_number += 1
+            e.index = self._numbers[key]
+        self.snapshot = snap
+        return snap
 
     # ------------------------------------------------------------------ guards
     def _guard(self, write: bool) -> ActionResult | None:
@@ -767,7 +783,7 @@ class MacController:
         refused = self._guard(READ)
         if refused:
             return self._done("read", {}, refused)
-        self.snapshot = read_window(self.sys)
+        self._read()
         return self._done("read", {}, ActionResult(not self.snapshot.error, "Current window:", self.snapshot))
 
     def screenshot(self, display: int | None = None) -> ActionResult:
@@ -801,14 +817,14 @@ class MacController:
 
     # ------------------------------------------------------------------ acting
     def click(self, element: int | None = None, x: float | None = None, y: float | None = None,
-              display: int | None = None, double: bool = False) -> ActionResult:
+              display: int | None = None, double: bool = False, label: str | None = None) -> ActionResult:
         name = "double_click" if double else "click"
         args = {"element": element, "x": x, "y": y, "display": display}
         refused = self._guard(WRITE)
         if refused:
             return self._done(name, args, refused)
         if element is not None:
-            el, err = self._element(element)
+            el, err = self._element(element, label)
             if err:
                 return self._done(name, args, err)
             if not el.enabled:
@@ -872,13 +888,13 @@ class MacController:
             return ActionResult(False, "Refused: the focused field changed.")
         return None
 
-    def type_text(self, text: str, element: int | None = None) -> ActionResult:
+    def type_text(self, text: str, element: int | None = None, label: str | None = None) -> ActionResult:
         args = {"text_len": len(text), "element": element}
         refused = self._guard(WRITE)
         if refused:
             return self._done("type_text", args, refused)
         if element is not None:
-            el, err = self._element(element)
+            el, err = self._element(element, label)
             if err:
                 return self._done("type_text", args, err)
             if el.secure:
@@ -995,13 +1011,16 @@ class MacController:
         return self._after("open_app", args, f"Opened {name}.")
 
     # ------------------------------------------------------------------ helpers
-    def _element(self, index: int) -> tuple[Element | None, ActionResult | None]:
+    def _element(self, index: int, label: str | None = None) -> tuple[Element | None, ActionResult | None]:
         snap = self.snapshot
         el = next((e for e in snap.elements if e.index == index), None) if snap else None
         if el is None:
             return None, ActionResult(False, f"There's no element [{index}] in the current list. Read the window again.")
+        if label is not None and label.strip() and label.strip() != el.label:
+            return None, ActionResult(False, f"[{index}] is now {_quote(el.label or el.role)}, not {_quote(label)}. "
+                                      "Nothing was pressed; use the latest list.", snap)
         if not self.sys.alive(el.ref):
-            self.snapshot = read_window(self.sys)
+            self._read()
             return None, ActionResult(False, f"[{index}] is gone; the window changed.", self.snapshot)
         return el, None
 
@@ -1041,7 +1060,7 @@ class MacController:
 
     def _after(self, name: str, args: dict, text: str) -> ActionResult:
         self.sleep(self.settle)
-        self.snapshot = read_window(self.sys)
+        self._read()
         return self._done(name, args, ActionResult(True, text, self.snapshot))
 
     def _done(self, name: str, args: dict, result: ActionResult) -> ActionResult:
@@ -1142,8 +1161,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--delay", type=float, default=0.0, help="seconds to wait first (time to switch apps)")
     ap.add_argument("--prompt", action="store_true", help="ask macOS to show the Accessibility prompt")
     ap.add_argument("--demo", action="store_true", help="add 2 + 2 in Calculator (presses its buttons)")
+    ap.add_argument("--job", metavar="GOAL", help="run one real screen-control job through Claude Code "
+                    "(test only: forces SCREEN_CONTROL on for this run; anything needing a yes is cancelled)")
     args = ap.parse_args(argv)
-    if not (args.check or args.inspect or args.demo):
+    if not (args.check or args.inspect or args.demo or args.job):
         args.check = True
 
     backend = MacBackend()
@@ -1155,8 +1176,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  {k.replace('_', ' '):18} {'on' if v else 'OFF' if v is False else 'unknown'}")
     if not report["accessibility"]:
         print("\nAccessibility is off: System Settings > Privacy & Security > Accessibility > + > that app > on.")
-        if args.inspect or args.demo:
+        if args.inspect or args.demo or args.job:
             return 2
+    if args.job:
+        return _run_job(args.job)
     if args.demo:
         print("\nDemo: 2 + 2 in Calculator. Move the mouse to stop it.\n")
         return demo()
@@ -1176,6 +1199,25 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\n({len(snap.elements)} elements in {snap.seconds:.2f} s)")
         return 0 if not snap.error else 1
     return 0
+
+
+def _run_job(goal: str) -> int:
+    import asyncio
+    import dataclasses
+    from blink.config import settings
+    from blink.control import session
+    cfg = dataclasses.replace(settings, screen_control=True)
+    print(f"\nJob: {goal}\n(move the mouse to stop it)\n", flush=True)
+
+    async def go():
+        started = time.monotonic()
+        r = await session.operate(goal, cfg)
+        if r.kind == "confirm":
+            print(f"Needs a yes: {r.question}\n(no one to answer here: cancelling)")
+            await session.cancel_current("cancelled by the test runner")
+        print(f"Result ({r.kind}, {time.monotonic() - started:.1f} s): {r.text or r.question}")
+        return 0 if r.kind in ("done", "confirm") else 1
+    return asyncio.run(go())
 
 
 if __name__ == "__main__":

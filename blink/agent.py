@@ -111,6 +111,7 @@ class PendingAction:
     readback: str
     created: float = field(default_factory=time.time)
     route: str = "fast"
+    cancel_call: dict | None = None     # run when he says no / cancels / it times out (e.g. end a paused job)
 
 
 @dataclass
@@ -206,7 +207,8 @@ class Agent:
 
         # 1. kill switch
         if KILL_RE.search(text):
-            self.pending = None
+            pending, self.pending = self.pending, None
+            await self._cancel_pending(pending)
             result.killed = True
             if self.on_kill:
                 await self.on_kill()
@@ -356,14 +358,24 @@ class Agent:
                     self.conversation.add_assistant(readback)
                     self.bus.emit("confirm_request", {"tool": call["name"], "args": call["arguments"], "text": readback})
                     result.awaiting_confirmation = True
-                    trace.mark("confirm_request", tool=call["name"], args=json.dumps(call["arguments"], default=str))
+                    trace.mark("confirm_request", tool=call["name"], args=self._trace_args(call))
                     await say(readback)
                     return
                 self.bus.emit("status", {"panel": "activity", "text": f"Running {call['name']}"})
-                trace.mark("tool_call", tool=call["name"], args=json.dumps(call["arguments"], default=str))
+                trace.mark("tool_call", tool=call["name"], args=self._trace_args(call))
                 outcome = await self.tools.execute(call["name"], call["arguments"])
                 trace.mark("tool_result", tool=call["name"], ok=outcome.ok,
                            result="[private]" if outcome.private else outcome.content)
+                ask = _confirm_request(outcome)
+                if ask:
+                    # The tool ran partway and now needs his spoken yes (a paused screen-control job).
+                    self.conversation.add_tool_result(call["id"], call["name"],
+                                                      "Paused: waiting for Chad's spoken yes. " + ask["question"],
+                                                      private=outcome.private)
+                    for other in calls[calls.index(call) + 1:]:
+                        self.conversation.add_tool_result(other["id"], other["name"], "Skipped.")
+                    await self._ask_yes(ask, route, say, result)
+                    return
                 self.conversation.add_tool_result(call["id"], call["name"], outcome.content, private=outcome.private)
                 if outcome.private and route == "fast":
                     route = "private"   # private data must not go back to Groq
@@ -390,6 +402,30 @@ class Agent:
         for sentence in splitter.feed(reply) + splitter.flush():
             await say(sentence)
 
+    def _trace_args(self, call: dict) -> str:
+        tool = self.tools.get(call["name"])
+        args = tool.safe_args(call["arguments"]) if tool else call["arguments"]
+        return json.dumps(args, default=str)
+
+    async def _ask_yes(self, ask: dict, route: str, say: Speak, result: TurnResult) -> None:
+        """A tool asked for confirmation mid-way: hold its continuation until he says yes."""
+        call = {"id": f"resume_{int(time.time() * 1000)}", "name": ask["tool"], "arguments": ask.get("args", {})}
+        cancel = ask.get("cancel_tool")
+        self.pending = PendingAction(call=call, readback=ask["question"], route=route,
+                                     cancel_call={"name": cancel, "arguments": ask.get("args", {})} if cancel else None)
+        self.conversation.add_assistant(ask["question"])
+        self.bus.emit("confirm_request", {"tool": ask["tool"], "args": {}, "text": ask["question"]})
+        result.awaiting_confirmation = True
+        trace.mark("confirm_request", tool=ask["tool"])
+        await say(ask["question"])
+
+    async def _cancel_pending(self, pending: PendingAction | None) -> None:
+        if pending and pending.cancel_call:
+            try:
+                await self.tools.execute(pending.cancel_call["name"], pending.cancel_call["arguments"], confirmed=True)
+            except Exception:
+                log.exception("cancel hook failed")
+
     @staticmethod
     def _claims_without_acting(reply: str) -> bool:
         """A reply to an action request that says it's done (or says nothing) but isn't a question."""
@@ -403,6 +439,7 @@ class Agent:
         self.conversation.add_user(text)
         expired = time.time() - pending.created > CONFIRM_TTL
         if expired or not YES_RE.search(text) or NEGATION_RE.search(text):
+            await self._cancel_pending(pending)
             line = "That request timed out, sir — cancelled." if expired else "Cancelled, sir."
             self.conversation.add({"role": "system", "content": f"{pending.call['name']} was cancelled; not executed."})
             self.conversation.add_assistant(line)
@@ -418,6 +455,10 @@ class Agent:
                    result="[private]" if outcome.private else outcome.content)
         self.conversation.add({"role": "system", "content": f"{call['name']} executed after confirmation. Result: "
                                f"{outcome.content[:1500]}", "private": outcome.private})
+        ask = _confirm_request(outcome)
+        if ask:
+            await self._ask_yes(ask, pending.route, say, result)
+            return
         if outcome.ok:
             line = outcome.spoken or "Done, sir."
         else:
@@ -465,6 +506,13 @@ class Agent:
         """A single LLM call outside the conversation (alerts, briefing wording)."""
         return await self.router.complete(self.persona(), [{"role": "user", "content": prompt}], route=route,
                                           fast_model=False)
+
+
+def _confirm_request(outcome) -> dict | None:
+    """A tool result shaped {"confirm": {"question", "tool", "args", "cancel_tool"}} asks for a spoken yes."""
+    data = outcome.data if isinstance(outcome.data, dict) else None
+    ask = data.get("confirm") if data else None
+    return ask if isinstance(ask, dict) and ask.get("question") and ask.get("tool") else None
 
 
 def tool_result_json(data) -> str:

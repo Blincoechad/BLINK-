@@ -548,3 +548,27 @@ def test_open_app_windows_are_not_system_dialogs():
         assert owner not in mac.SYSTEM_DIALOG_OWNERS
     for owner in ("securityagent", "usernotificationcenter", "coreservicesuiagent", "loginwindow"):
         assert owner in mac.SYSTEM_DIALOG_OWNERS
+
+
+def test_element_numbers_stay_stable_when_a_row_disappears():
+    # Calculator's expression line vanishes after All Clear; buttons below must keep their numbers.
+    expr = Node("AXStaticText", actions=(), AXValue="3+4", AXPosition=(2008, 290), AXSize=(275, 20))
+    buttons = [btn("All Clear", 2127, 361), btn("6", 2181, 469), btn("Subtract", 2235, 469), btn("Equals", 2235, 577)]
+    win = Node("AXWindow", children=[expr, *buttons])
+    s = FakeSystem(win)
+    c = controller(s)
+    before = {e.label: e.index for e in c.read().snapshot.elements}
+    win.kids.remove(expr)                                   # the row disappears
+    after = {e.label: e.index for e in c.read().snapshot.elements}
+    assert all(after[k] == before[k] for k in after)
+    assert c.click(element=before["6"]).text == 'Pressed [%d] "6".' % before["6"]
+    assert ("press", "6") in s.events and ("press", "Subtract") not in s.events
+
+
+def test_label_mismatch_is_refused():
+    s = FakeSystem(Node("AXWindow", children=[btn("6", 10, 10), btn("Subtract", 60, 10)]))
+    c = controller(s)
+    c.read()
+    r = c.click(element=2, label="6")
+    assert not r.ok and '[2] is now "Subtract", not "6"' in r.text and not s.events
+    assert c.click(element=2, label="Subtract").ok

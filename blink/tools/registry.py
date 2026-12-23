@@ -48,6 +48,15 @@ class Tool:
     available: Callable[[], bool] | None = None
     category: str = "general"
     timeout: float = 30.0
+    log_args: Callable[[dict], dict] | None = None   # what logs and traces may record about the arguments
+
+    def safe_args(self, args: dict) -> dict:
+        if self.log_args:
+            try:
+                return self.log_args(args or {})
+            except Exception:
+                return {"redacted": True}
+        return args
 
     def schema(self) -> dict:
         return {"type": "function", "function": {"name": self.name, "description": self.description,
@@ -129,7 +138,7 @@ class ToolRegistry:
 
         spoken = result.pop("spoken", "") if isinstance(result, dict) else ""
         content = result if isinstance(result, str) else json.dumps(result, default=str)
-        _log_action(name, args, t.risk, confirmed, ok, content, time.time() - started)
+        _log_action(name, t.safe_args(args), t.risk, confirmed, ok, content, time.time() - started)
         return ToolOutcome(name, ok, content[:6000], spoken=spoken, private=t.private,
                            data=result)
 
@@ -153,14 +162,15 @@ registry = ToolRegistry()
 def tool(name: str, description: str, params: dict | None = None, required: list[str] | None = None,
          risk: str = "safe", private: bool = False, readback: Callable[[dict], str] | None = None,
          confirm_if: Callable[[dict], Any] | None = None, available: Callable[[], bool] | None = None,
-         category: str = "general", timeout: float = 30.0, reg: ToolRegistry | None = None):
+         category: str = "general", timeout: float = 30.0, reg: ToolRegistry | None = None,
+         log_args: Callable[[dict], dict] | None = None):
     """Decorator that registers a function as a BLINK tool."""
     def wrap(fn):
         (reg or registry).register(Tool(
             name=name, description=description,
             parameters={"type": "object", "properties": params or {}, "required": required or []},
             func=fn, risk=risk, private=private, readback=readback, confirm_if=confirm_if,
-            available=available, category=category, timeout=timeout,
+            available=available, category=category, timeout=timeout, log_args=log_args,
         ))
         return fn
     return wrap
@@ -170,7 +180,7 @@ def load_all_tools() -> ToolRegistry:
     """Import every tool module so their @tool decorators run."""
     import importlib
     for mod in ("info", "system_mac", "files", "developer", "phone", "google", "github_tools", "my_apps",
-                "smarthome", "memory_tools", "blink_tools"):
+                "smarthome", "memory_tools", "blink_tools", "screen_control"):
         try:
             importlib.import_module(f"blink.tools.{mod}")
         except ModuleNotFoundError as e:
