@@ -92,5 +92,6 @@
     if (cmd === 'mute') sock.send({ type: 'mute', muted: arg });
     if (cmd === 'stop') sock.send({ type: 'stop' });
     if (cmd === 'quit') sock.send({ type: 'quit' });
+    if (cmd === 'esc') sock.send({ type: 'esc' });
   });
 })();

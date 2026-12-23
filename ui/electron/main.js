@@ -148,7 +148,19 @@ ipcMain.on('set-muted-menu', (_e, m) => { muted = !!m; });
 ipcMain.on('ui-command', (_e, cmd) => {
   if (cmd === 'open_hud') openHud();
   if (cmd === 'close_hud') closeHud();
+  if (cmd === 'esc_watch_on') setEscWatch(true);
+  if (cmd === 'esc_watch_off') setEscWatch(false);
 });
+
+// Esc stops a screen-control job. Registered only while a job runs (it swallows Esc system-wide),
+// and BLINK releases it around its own Esc presses.
+function setEscWatch(on) {
+  if (on && !globalShortcut.isRegistered('Escape')) {
+    if (!globalShortcut.register('Escape', () => sendToOrb('esc'))) console.warn('Could not register Esc.');
+  } else if (!on && globalShortcut.isRegistered('Escape')) {
+    globalShortcut.unregister('Escape');
+  }
+}
 ipcMain.on('drag-start', () => { if (orbWin) dragOrigin = orbWin.getPosition(); });
 ipcMain.on('drag-move', (_e, dx, dy) => {
   if (orbWin && dragOrigin) orbWin.setPosition(Math.round(dragOrigin[0] + dx), Math.round(dragOrigin[1] + dy));

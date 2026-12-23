@@ -17,7 +17,11 @@ element needs no conversion (screenshots do; that's Phase 2).
     python -m blink.control.mac --inspect --app Calculator
     scripts/inspect_as_blink.sh Calculator              # same, run as BLINK's LaunchAgent Python
 
-No clicking or typing happens in this file yet.
+    scripts/as_blink.sh --demo                          # Phase 2: 2 + 2 in Calculator
+
+Part 2, the hands (MacSystem + MacController): press / click / type / keys / scroll / wait /
+open_app / screenshot, each behind the checks in blink/control/safety.py and the stop monitor
+in blink/control/stop.py.
 """
 from __future__ import annotations
 
@@ -301,14 +305,32 @@ class MacBackend:
         return AppInfo(pid, name, bundle)
 
     def focused_app(self) -> AppInfo | None:
-        # Ask the accessibility system (stays current without an AppKit run loop, unlike NSWorkspace).
+        """
+        The app in front. The accessibility query works from a terminal but fails (-25204) under
+        launchd, so fall back to the owner of the topmost normal window (always current, no run loop
+        needed), then to NSWorkspace.
+        """
         AX = self.AX
-        system = AX.AXUIElementCreateSystemWide()
-        err, app_el = AX.AXUIElementCopyAttributeValue(system, "AXFocusedApplication", None)
-        if err != AX.kAXErrorSuccess or app_el is None:
+        err, app_el = AX.AXUIElementCopyAttributeValue(AX.AXUIElementCreateSystemWide(), "AXFocusedApplication", None)
+        if err == AX.kAXErrorSuccess and app_el is not None:
+            err, pid = AX.AXUIElementGetPid(app_el, None)
+            if err == AX.kAXErrorSuccess:
+                return self._app_info(pid)
+        try:
+            import Quartz as Q
+            wins = Q.CGWindowListCopyWindowInfo(
+                Q.kCGWindowListOptionOnScreenOnly | Q.kCGWindowListExcludeDesktopElements, Q.kCGNullWindowID) or []
+            for w in wins:                       # front to back; layer 0 = normal app windows
+                if w.get("kCGWindowLayer") == 0 and w.get("kCGWindowOwnerPID"):
+                    return self._app_info(int(w["kCGWindowOwnerPID"]))
+        except Exception:
+            pass
+        try:
+            from AppKit import NSWorkspace
+            ra = NSWorkspace.sharedWorkspace().frontmostApplication()
+            return self._app_info(int(ra.processIdentifier())) if ra is not None else None
+        except Exception:
             return None
-        err, pid = AX.AXUIElementGetPid(app_el, None)
-        return self._app_info(pid) if err == AX.kAXErrorSuccess else None
 
     def app_by_name(self, name: str) -> AppInfo | None:
         from AppKit import NSWorkspace
@@ -376,6 +398,623 @@ def _is_ax_error(v: Any) -> bool:
         return False
 
 
+# ---------------------------------------------------------------------------- displays & coordinates
+@dataclass
+class Display:
+    index: int                     # 1-based, the number `screencapture -D` uses (same order as Quartz)
+    x: float                       # bounds in global points; secondary monitors can have negative origins
+    y: float
+    w: float
+    h: float
+    pixel_w: int = 0               # physical pixels (2x the points on Retina)
+    pixel_h: int = 0
+    main: bool = False
+
+    def contains(self, x: float, y: float) -> bool:
+        return self.x <= x < self.x + self.w and self.y <= y < self.y + self.h
+
+
+@dataclass
+class Shot:
+    """A screenshot of one display, possibly scaled down: width/height are the image's pixels."""
+    display: Display
+    path: Any
+    width: int
+    height: int
+
+
+def image_to_screen(shot: Shot, px: float, py: float) -> tuple[float, float]:
+    """
+    A point in a screenshot (image pixels, as the model sees it) -> global screen points for mouse events.
+
+    The image may be scaled down from the display's physical pixels, the display may be Retina
+    (2 pixels per point) or not, and it may sit left of or above the main display (negative origin).
+    Mapping image pixels proportionally onto the display's bounds in points handles all of these at once.
+    """
+    if not (0 <= px <= shot.width and 0 <= py <= shot.height):
+        raise ValueError(f"({px:.0f}, {py:.0f}) is outside the {shot.width}x{shot.height} screenshot")
+    d = shot.display
+    x = d.x + px * d.w / shot.width
+    y = d.y + py * d.h / shot.height
+    # The far edge belongs to the next display: stay inside this one.
+    return min(x, d.x + d.w - 1), min(y, d.y + d.h - 1)
+
+
+def screen_to_image(shot: Shot, x: float, y: float) -> tuple[float, float]:
+    """Global points -> screenshot pixels (for drawing where an element is)."""
+    d = shot.display
+    return (x - d.x) * shot.width / d.w, (y - d.y) * shot.height / d.h
+
+
+def display_at(displays: list[Display], x: float, y: float) -> Display | None:
+    return next((d for d in displays if d.contains(x, y)), None)
+
+
+# ---------------------------------------------------------------------------- keys
+KEYCODES = {
+    "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11, "q": 12, "w": 13,
+    "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25,
+    "7": 26, "-": 27, "8": 28, "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "l": 37, "j": 38,
+    "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "n": 45, "m": 46, ".": 47, "`": 50,
+    "return": 36, "enter": 36, "tab": 48, "space": 49, "delete": 51, "backspace": 51, "escape": 53, "esc": 53,
+    "forwarddelete": 117, "home": 115, "end": 119, "pageup": 116, "pagedown": 121,
+    "left": 123, "right": 124, "down": 125, "up": 126,
+    "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100, "f9": 101, "f10": 109,
+    "f11": 103, "f12": 111,
+}
+MODIFIERS = {"cmd": "cmd", "command": "cmd", "⌘": "cmd", "shift": "shift", "⇧": "shift", "option": "alt",
+             "opt": "alt", "alt": "alt", "⌥": "alt", "ctrl": "ctrl", "control": "ctrl", "⌃": "ctrl", "fn": "fn"}
+
+
+@dataclass
+class KeyCombo:
+    key: str
+    modifiers: tuple[str, ...] = ()
+
+    def __str__(self) -> str:
+        return "+".join([*self.modifiers, self.key])
+
+
+def parse_keys(spec: str) -> list[KeyCombo]:
+    """'cmd+shift+n' -> one combo; 'cmd+a, delete' or 'down down return' -> several, pressed in order."""
+    combos = []
+    for chunk in spec.replace(",", " ").split():
+        parts = [p for p in chunk.lower().split("+") if p]
+        if not parts:
+            continue
+        *mods, key = parts
+        bad = [m for m in mods if m not in MODIFIERS]
+        if bad:
+            raise ValueError(f"unknown modifier {bad[0]!r}")
+        if key not in KEYCODES:
+            raise ValueError(f"unknown key {key!r}")
+        order = ("ctrl", "alt", "shift", "cmd", "fn")
+        canon = tuple(sorted({MODIFIERS[m] for m in mods}, key=order.index))
+        combos.append(KeyCombo("escape" if key == "esc" else "return" if key == "enter" else key, canon))
+    if not combos:
+        raise ValueError("no keys given")
+    return combos
+
+
+# ---------------------------------------------------------------------------- real hands
+OUR_EVENT_TAG = 0x424C4E4B   # "BLNK": stamped on every event BLINK posts (event source user data)
+
+
+class MacSystem(MacBackend):
+    """MacBackend plus real input: mouse, keyboard, scroll, displays, screenshots, lock state."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        import Quartz
+        self.Q = Quartz
+
+    # ---- displays / screen state
+    def displays(self) -> list[Display]:
+        Q = self.Q
+        err, ids, n = Q.CGGetActiveDisplayList(16, None, None)
+        out = []
+        for i, d in enumerate(ids[:n], 1):
+            b = Q.CGDisplayBounds(d)
+            mode = Q.CGDisplayCopyDisplayMode(d)
+            out.append(Display(i, b.origin.x, b.origin.y, b.size.width, b.size.height,
+                               int(Q.CGDisplayModeGetPixelWidth(mode)) if mode else 0,
+                               int(Q.CGDisplayModeGetPixelHeight(mode)) if mode else 0,
+                               bool(Q.CGDisplayIsMain(d))))
+        return out
+
+    def screen_locked(self) -> bool:
+        info = self.Q.CGSessionCopyCurrentDictionary() or {}
+        return bool(info.get("CGSSessionScreenIsLocked", False))
+
+    def secure_input_on(self) -> bool:
+        """macOS Secure Input (on while any password field has focus, anywhere)."""
+        try:
+            import ctypes
+            carbon = ctypes.CDLL("/System/Library/Frameworks/Carbon.framework/Carbon")
+            return bool(carbon.IsSecureEventInputEnabled())
+        except Exception:
+            return False
+
+    def mouse_position(self) -> tuple[float, float]:
+        loc = self.Q.CGEventGetLocation(self.Q.CGEventCreate(None))
+        return (loc.x, loc.y)
+
+    def app_at(self, x: float, y: float) -> AppInfo | None:
+        AX = self.AX
+        err, el = AX.AXUIElementCopyElementAtPosition(AX.AXUIElementCreateSystemWide(), x, y, None)
+        if err != AX.kAXErrorSuccess or el is None:
+            return None
+        err, pid = AX.AXUIElementGetPid(el, None)
+        return self._app_info(pid) if err == AX.kAXErrorSuccess else None
+
+    def focused_element(self, app: AppInfo) -> Any:
+        AX = self.AX
+        app_el = AX.AXUIElementCreateApplication(app.pid)
+        AX.AXUIElementSetMessagingTimeout(app_el, self.MESSAGING_TIMEOUT)
+        err, el = AX.AXUIElementCopyAttributeValue(app_el, "AXFocusedUIElement", None)
+        return el if err == AX.kAXErrorSuccess else None
+
+    # ---- accessibility actions
+    def press(self, el: Any) -> bool:
+        return self.AX.AXUIElementPerformAction(el, "AXPress") == self.AX.kAXErrorSuccess
+
+    def focus(self, el: Any) -> bool:
+        return self.AX.AXUIElementSetAttributeValue(el, "AXFocused", True) == self.AX.kAXErrorSuccess
+
+    def alive(self, el: Any) -> bool:
+        return bool(self.attrs(el, ["AXRole"]))
+
+    def raise_app(self, app: AppInfo) -> None:
+        from AppKit import NSApplicationActivateIgnoringOtherApps, NSRunningApplication
+        ra = NSRunningApplication.runningApplicationWithProcessIdentifier_(app.pid)
+        if ra is not None:
+            ra.activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
+
+    # ---- raw input (every event is stamped as ours)
+    def _post(self, ev: Any) -> None:
+        Q = self.Q
+        Q.CGEventSetIntegerValueField(ev, Q.kCGEventSourceUserData, OUR_EVENT_TAG)
+        Q.CGEventPost(Q.kCGHIDEventTap, ev)
+
+    def move_mouse(self, x: float, y: float) -> None:
+        Q = self.Q
+        self._post(Q.CGEventCreateMouseEvent(None, Q.kCGEventMouseMoved, (x, y), Q.kCGMouseButtonLeft))
+
+    def click(self, x: float, y: float, count: int = 1) -> None:
+        Q = self.Q
+        self.move_mouse(x, y)
+        time.sleep(0.03)
+        for n in range(1, count + 1):
+            for kind in (Q.kCGEventLeftMouseDown, Q.kCGEventLeftMouseUp):
+                ev = Q.CGEventCreateMouseEvent(None, kind, (x, y), Q.kCGMouseButtonLeft)
+                Q.CGEventSetIntegerValueField(ev, Q.kCGMouseEventClickState, n)
+                self._post(ev)
+            time.sleep(0.04)
+
+    def scroll(self, dy: int, dx: int = 0) -> None:
+        Q = self.Q
+        self._post(Q.CGEventCreateScrollWheelEvent(None, Q.kCGScrollEventUnitLine, 2, dy, dx))
+
+    def key(self, combo: KeyCombo) -> None:
+        Q = self.Q
+        flags = 0
+        for m in combo.modifiers:
+            flags |= {"cmd": Q.kCGEventFlagMaskCommand, "shift": Q.kCGEventFlagMaskShift,
+                      "alt": Q.kCGEventFlagMaskAlternate, "ctrl": Q.kCGEventFlagMaskControl,
+                      "fn": Q.kCGEventFlagMaskSecondaryFn}[m]
+        code = KEYCODES[combo.key]
+        for down in (True, False):
+            ev = Q.CGEventCreateKeyboardEvent(None, code, down)
+            Q.CGEventSetFlags(ev, flags)
+            self._post(ev)
+        time.sleep(0.02)
+
+    def type_unicode(self, text: str) -> None:
+        Q = self.Q
+        for line_no, line in enumerate(text.split("\n")):
+            if line_no:
+                self.key(KeyCombo("return"))
+            for i in range(0, len(line), 16):          # macOS takes at most ~20 characters per event
+                chunk = line[i:i + 16]
+                for down in (True, False):
+                    ev = Q.CGEventCreateKeyboardEvent(None, 0, down)
+                    Q.CGEventKeyboardSetUnicodeString(ev, len(chunk.encode("utf-16-le")) // 2, chunk)
+                    self._post(ev)
+                time.sleep(0.01)
+
+    # ---- apps & screenshots
+    def open_app(self, name: str) -> bool:
+        import subprocess
+        return subprocess.run(["open", "-a", name], capture_output=True, timeout=15).returncode == 0
+
+    def screenshot(self, display: Display, out_dir: Any, max_px: int = 1600) -> Shot:
+        import subprocess
+        from pathlib import Path
+        out = Path(out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        png, jpg = out / f"control-{display.index}.png", out / f"control-{display.index}.jpg"
+        for f in (png, jpg):
+            f.unlink(missing_ok=True)
+        r = subprocess.run(["screencapture", "-x", "-D", str(display.index), str(png)], capture_output=True,
+                           text=True, timeout=15)
+        if not png.exists() or png.stat().st_size == 0:
+            raise RuntimeError(r.stderr.strip() or "screencapture made no image (Screen Recording permission?)")
+        subprocess.run(["sips", "-s", "format", "jpeg", "-s", "formatOptions", "75", "-Z", str(max_px), str(png),
+                        "--out", str(jpg)], capture_output=True, timeout=15)
+        path = jpg if jpg.exists() and jpg.stat().st_size else png
+        dims = subprocess.run(["sips", "-g", "pixelWidth", "-g", "pixelHeight", str(path)], capture_output=True,
+                              text=True, timeout=15).stdout.split()
+        png.unlink(missing_ok=True) if path == jpg else None
+        return Shot(display, path, int(dims[-3]), int(dims[-1]))
+
+
+# ---------------------------------------------------------------------------- the controller
+@dataclass
+class ActionResult:
+    ok: bool
+    text: str
+    snapshot: WindowSnapshot | None = None
+    needs_approval: str = ""        # app name BLINK must ask about before continuing
+    shot: Shot | None = None
+
+    def report(self) -> str:
+        """What the model sees: the outcome, then the fresh element list."""
+        out = self.text
+        if self.snapshot is not None:
+            out += "\n\n" + self.snapshot.text()
+        if self.shot is not None:
+            out += (f"\n\nScreenshot of display {self.shot.display.index}: {self.shot.path} "
+                    f"({self.shot.width}x{self.shot.height}; click in these pixels with display={self.shot.display.index})")
+        return out
+
+
+WRITE, READ = True, False
+
+
+class MacController:
+    """
+    Every action: stopped? screen locked? which app is in front, and may we touch it?
+    Then act (pressing an accessibility element first, a mouse click only when that can't work),
+    wait for the app to settle, and return the outcome with a fresh element list.
+    """
+
+    def __init__(self, system: Any, policy: Any, stop: Any, shots_dir: Any = None, max_px: int = 1600,
+                 settle: float = 0.35, sleep: Any = time.sleep, action_log: Any = None) -> None:
+        from pathlib import Path
+        self.sys, self.policy, self.stop = system, policy, stop
+        self.shots_dir = Path(shots_dir) if shots_dir else Path(__file__).resolve().parents[1] / "data" / "control"
+        self.max_px, self.settle, self.sleep = max_px, settle, sleep
+        self.action_log = action_log or _log_action
+        self.snapshot: WindowSnapshot | None = None
+        self.shots: dict[int, Shot] = {}
+
+    # ------------------------------------------------------------------ guards
+    def _guard(self, write: bool) -> ActionResult | None:
+        self.stop.check()
+        if self.sys.screen_locked():
+            return ActionResult(False, "The screen is locked, so I won't touch anything.")
+        app = self.sys.focused_app()
+        verdict = self.policy.classify(app, self._window_title(app))
+        if not verdict.can_read:
+            return ActionResult(False, f"Refused: {verdict.reason}.")
+        if write and verdict.kind == "view_only":
+            return ActionResult(False, f"Refused: {verdict.reason}.")
+        if write and verdict.kind == "needs_approval":
+            return ActionResult(False, f"Paused: {verdict.reason}. Ask Chad first.", needs_approval=app.name)
+        return None
+
+    def _guard_point(self, x: float, y: float) -> ActionResult | None:
+        """A mouse click lands on whatever is at that point: check that app too."""
+        app = self.sys.app_at(x, y)
+        verdict = self.policy.classify(app)
+        if app is None:
+            return ActionResult(False, f"Refused: I can't tell what is at ({x:.0f}, {y:.0f}).")
+        if verdict.kind == "needs_approval":
+            return ActionResult(False, f"Paused: {verdict.reason}. Ask Chad first.", needs_approval=app.name)
+        if not verdict.can_write:
+            return ActionResult(False, f"Refused: {verdict.reason}.")
+        return None
+
+    def _window_title(self, app: AppInfo | None) -> str:
+        if app is None:
+            return ""
+        win = self.sys.window(app)
+        return str(self.sys.attrs(win, ["AXTitle"]).get("AXTitle") or "") if win is not None else ""
+
+    # ------------------------------------------------------------------ reading
+    def read(self) -> ActionResult:
+        refused = self._guard(READ)
+        if refused:
+            return self._done("read", {}, refused)
+        self.snapshot = read_window(self.sys)
+        return self._done("read", {}, ActionResult(not self.snapshot.error, "Current window:", self.snapshot))
+
+    def screenshot(self, display: int | None = None) -> ActionResult:
+        refused = self._guard(READ)
+        if refused:
+            return self._done("screenshot", {"display": display}, refused)
+        displays = self.sys.displays()
+        target = next((d for d in displays if d.index == display), None) if display else self._front_display(displays)
+        if target is None:
+            return self._done("screenshot", {"display": display},
+                              ActionResult(False, f"There's no display {display}; there are {len(displays)}."))
+        try:
+            shot = self.sys.screenshot(target, self.shots_dir, self.max_px)
+        except Exception as e:
+            return self._done("screenshot", {"display": display}, ActionResult(False, f"Screenshot failed: {e}"))
+        self.shots[target.index] = shot
+        return self._done("screenshot", {"display": target.index}, ActionResult(True, "Screenshot taken.", shot=shot))
+
+    def _front_display(self, displays: list[Display]) -> Display | None:
+        snap = self.snapshot
+        app = self.sys.focused_app()
+        win = self.sys.window(app) if app else None
+        a = self.sys.attrs(win, ["AXPosition", "AXSize"]) if win is not None else {}
+        pos, size = _pair(a.get("AXPosition")), _pair(a.get("AXSize"))
+        if pos and size:
+            d = display_at(displays, pos[0] + size[0] / 2, pos[1] + size[1] / 2)
+            if d:
+                return d
+        del snap
+        return next((d for d in displays if d.main), displays[0] if displays else None)
+
+    # ------------------------------------------------------------------ acting
+    def click(self, element: int | None = None, x: float | None = None, y: float | None = None,
+              display: int | None = None, double: bool = False) -> ActionResult:
+        name = "double_click" if double else "click"
+        args = {"element": element, "x": x, "y": y, "display": display}
+        refused = self._guard(WRITE)
+        if refused:
+            return self._done(name, args, refused)
+        if element is not None:
+            el, err = self._element(element)
+            if err:
+                return self._done(name, args, err)
+            if not el.enabled:
+                return self._done(name, args, ActionResult(False, f"[{element}] is disabled."))
+            if not double and "AXPress" in el.actions and self.sys.press(el.ref):
+                return self._after(name, args, f"Pressed [{element}] {_quote(el.label or el.role)}.")
+            if el.center is None:
+                return self._done(name, args, ActionResult(False, f"[{element}] has no position to click."))
+            px, py = el.center
+            what = f"[{element}] {_quote(el.label or el.role)}"
+        else:
+            point, err = self._screen_point(x, y, display)
+            if err:
+                return self._done(name, args, err)
+            px, py = point
+            what = f"({x:.0f}, {y:.0f}) on display {display or self._only_shot_display()}"
+        refused = self._guard_point(px, py)
+        if refused:
+            return self._done(name, args, refused)
+        self.stop.check()
+        with self.stop.own_mouse_move(px, py):
+            self.sys.click(px, py, 2 if double else 1)
+        return self._after(name, args, f"{'Double-clicked' if double else 'Clicked'} {what}.")
+
+    def type_text(self, text: str, element: int | None = None) -> ActionResult:
+        args = {"text_len": len(text), "element": element}
+        refused = self._guard(WRITE)
+        if refused:
+            return self._done("type_text", args, refused)
+        if element is not None:
+            el, err = self._element(element)
+            if err:
+                return self._done("type_text", args, err)
+            if el.secure:
+                return self._done("type_text", args, ActionResult(False, "Refused: that's a password field. I never type into those."))
+            if not self.sys.focus(el.ref) and el.center:
+                cx, cy = el.center
+                refused = self._guard_point(cx, cy)
+                if refused:
+                    return self._done("type_text", args, refused)
+                with self.stop.own_mouse_move(cx, cy):
+                    self.sys.click(cx, cy)
+            self.sleep(0.1)
+        refused = self._secure_focus()
+        if refused:
+            return self._done("type_text", args, refused)
+        self.stop.check()
+        self.sys.type_unicode(text)
+        return self._after("type_text", args, f"Typed {len(text)} characters.")
+
+    def press_keys(self, keys: str) -> ActionResult:
+        args = {"keys": keys}
+        try:
+            combos = parse_keys(keys)
+        except ValueError as e:
+            return self._done("press_keys", args, ActionResult(False, f"Couldn't press that: {e}."))
+        refused = self._guard(WRITE)
+        if refused:
+            return self._done("press_keys", args, refused)
+        for combo in combos:
+            self.stop.check()
+            if combo.key == "escape" and not combo.modifiers:
+                with self.stop.own_escape():
+                    self.sys.key(combo)
+            else:
+                self.sys.key(combo)
+        return self._after("press_keys", args, f"Pressed {', '.join(map(str, combos))}.")
+
+    def scroll(self, direction: str, amount: int = 3, element: int | None = None, x: float | None = None,
+               y: float | None = None, display: int | None = None) -> ActionResult:
+        args = {"direction": direction, "amount": amount, "element": element, "x": x, "y": y, "display": display}
+        refused = self._guard(WRITE)
+        if refused:
+            return self._done("scroll", args, refused)
+        amount = max(1, min(int(amount), 15))
+        dy, dx = {"up": (amount, 0), "down": (-amount, 0), "left": (0, amount), "right": (0, -amount)}.get(
+            direction.lower(), (None, None))
+        if dy is None:
+            return self._done("scroll", args, ActionResult(False, "Scroll up, down, left or right."))
+        if element is not None:
+            el, err = self._element(element)
+            if err:
+                return self._done("scroll", args, err)
+            point = el.center
+        elif x is not None and y is not None:
+            point, err = self._screen_point(x, y, display)
+            if err:
+                return self._done("scroll", args, err)
+        else:
+            point = self._front_window_center()
+        if point is None:
+            return self._done("scroll", args, ActionResult(False, "I don't know where to scroll."))
+        refused = self._guard_point(*point)
+        if refused:
+            return self._done("scroll", args, refused)
+        self.stop.check()
+        with self.stop.own_mouse_move(*point):
+            self.sys.move_mouse(*point)
+            self.sys.scroll(dy, dx)
+        return self._after("scroll", args, f"Scrolled {direction} {amount}.")
+
+    def wait(self, seconds: float) -> ActionResult:
+        seconds = max(0.1, min(float(seconds), 5.0))
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            self.stop.check()
+            self.sleep(min(0.1, end - time.monotonic()))
+        return self.read()
+
+    def open_app(self, name: str) -> ActionResult:
+        args = {"app": name}
+        self.stop.check()
+        if self.sys.screen_locked():
+            return self._done("open_app", args, ActionResult(False, "The screen is locked, so I won't touch anything."))
+        verdict = self.policy.classify(AppInfo(-1, name))
+        if verdict.kind == "blocked":
+            return self._done("open_app", args, ActionResult(False, f"Refused: {verdict.reason}."))
+        if verdict.kind == "needs_approval":
+            return self._done("open_app", args, ActionResult(False, f"Paused: {verdict.reason}. Ask Chad first.",
+                                                             needs_approval=name))
+        if not self.sys.open_app(name):
+            return self._done("open_app", args, ActionResult(False, f"I couldn't find an app called {name}."))
+        for _ in range(30):                       # up to ~3 s for it to come to the front
+            self.stop.check()
+            app = self.sys.focused_app()
+            if app and app.name.lower() == name.lower() and self.sys.window(app) is not None:
+                break
+            self.sleep(0.1)
+        return self._after("open_app", args, f"Opened {name}.")
+
+    # ------------------------------------------------------------------ helpers
+    def _element(self, index: int) -> tuple[Element | None, ActionResult | None]:
+        snap = self.snapshot
+        el = next((e for e in snap.elements if e.index == index), None) if snap else None
+        if el is None:
+            return None, ActionResult(False, f"There's no element [{index}] in the current list. Read the window again.")
+        if not self.sys.alive(el.ref):
+            self.snapshot = read_window(self.sys)
+            return None, ActionResult(False, f"[{index}] is gone; the window changed.", self.snapshot)
+        return el, None
+
+    def _screen_point(self, x, y, display) -> tuple[tuple[float, float] | None, ActionResult | None]:
+        if x is None or y is None:
+            return None, ActionResult(False, "Give an element number, or x and y from a screenshot.")
+        idx = display or self._only_shot_display()
+        shot = self.shots.get(idx) if idx else None
+        if shot is None:
+            return None, ActionResult(False, "Take a screenshot of that display first, then click in its pixels.")
+        try:
+            return image_to_screen(shot, float(x), float(y)), None
+        except ValueError as e:
+            return None, ActionResult(False, str(e))
+
+    def _only_shot_display(self) -> int | None:
+        return next(iter(self.shots)) if len(self.shots) == 1 else None
+
+    def _front_window_center(self) -> tuple[float, float] | None:
+        app = self.sys.focused_app()
+        win = self.sys.window(app) if app else None
+        a = self.sys.attrs(win, ["AXPosition", "AXSize"]) if win is not None else {}
+        pos, size = _pair(a.get("AXPosition")), _pair(a.get("AXSize"))
+        return (pos[0] + size[0] / 2, pos[1] + size[1] / 2) if pos and size else None
+
+    def _secure_focus(self) -> ActionResult | None:
+        """Refuse to type when a password field has focus, or when we can't tell what has focus."""
+        if self.sys.secure_input_on():
+            return ActionResult(False, "Refused: a password field is active (macOS Secure Input is on).")
+        app = self.sys.focused_app()
+        el = self.sys.focused_element(app) if app else None
+        if el is None:
+            return ActionResult(False, "Refused: I can't tell which field has focus, so I won't type.")
+        a = self.sys.attrs(el, ["AXRole", "AXSubrole"])
+        if str(a.get("AXSubrole") or "") in SECURE_SUBROLES:
+            return ActionResult(False, "Refused: that's a password field. I never type into those.")
+        return None
+
+    def _after(self, name: str, args: dict, text: str) -> ActionResult:
+        self.sleep(self.settle)
+        self.snapshot = read_window(self.sys)
+        return self._done(name, args, ActionResult(True, text, self.snapshot))
+
+    def _done(self, name: str, args: dict, result: ActionResult) -> ActionResult:
+        try:
+            self.action_log(name, args, result)
+        except Exception:
+            pass
+        return result
+
+
+def _log_action(name: str, args: dict, result: ActionResult) -> None:
+    """One line per action in blink/logs/actions.log. Typed text is never logged, only its length."""
+    import json
+    from blink.tools.registry import ACTIONS_LOG
+    safe = {k: v for k, v in args.items() if k != "text" and v is not None}
+    entry = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "tool": "screen_control", "action": name, "args": safe,
+             "ok": result.ok, "result": result.text[:200], "needs_approval": result.needs_approval or None}
+    ACTIONS_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(ACTIONS_LOG, "a") as f:
+        f.write(json.dumps(entry, default=str) + "\n")
+
+
+# ---------------------------------------------------------------------------- demo
+def demo(system: Any = None, out=print, pause: float = 1.0, sleep: Any = time.sleep) -> int:
+    """
+    Add 2 + 2 in Calculator by pressing its buttons (All Clear first, since Calculator keeps the last
+    calculation), pausing `pause` seconds between presses so a mouse-move stop can be tried, then read
+    the display back and check it says 4. Calculator only.
+    """
+    from blink.control.safety import Policy
+    from blink.control.stop import StopMonitor, Stopped
+    system = system or MacSystem()
+    stop = StopMonitor(system.mouse_position)
+    ctrl = MacController(system, Policy(["Calculator"]), stop, sleep=sleep)
+    stop.start()
+    try:
+        r = ctrl.open_app("Calculator")
+        out(r.text)
+        if not r.ok:
+            return 1
+        snap = r.snapshot or ctrl.read().snapshot
+        for label in (("All Clear", "Clear"), ("2",), ("Add",), ("2",), ("Equals",)):
+            el = next((e for e in (snap.elements if snap else []) if e.role == "AXButton" and e.label in label), None)
+            if el is None:
+                where = f"{snap.app.name if snap and snap.app else 'no app'}: " + ", ".join(
+                    e.label for e in (snap.elements if snap else [])[:12])
+                out(f"Couldn't find Calculator's {label[0]} button (I see {where}).")
+                return 1
+            r = ctrl.click(element=el.index)
+            out(r.text)
+            if not r.ok:
+                return 1
+            snap = r.snapshot
+            end = time.monotonic() + pause
+            while time.monotonic() < end:          # stop-aware pause between presses
+                stop.check()
+                sleep(0.05)
+        texts = [e.label for e in snap.elements if e.role == "AXStaticText" and e.label]
+        answer = texts[-1] if texts else "?"
+        out(f"Calculator shows: {answer}")
+        return 0 if answer.replace(",", "").strip() == "4" else 1
+    except Stopped as e:
+        out(f"Stopped: {e}.")
+        return 4
+    finally:
+        stop.close()
+
+
 # ---------------------------------------------------------------------------- permissions
 def permission_report(backend: Backend | None = None) -> dict[str, bool | None]:
     """Which permissions the app running this process has. None = couldn't tell."""
@@ -404,8 +1043,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--app", help="read this running app's window instead of the front one")
     ap.add_argument("--delay", type=float, default=0.0, help="seconds to wait first (time to switch apps)")
     ap.add_argument("--prompt", action="store_true", help="ask macOS to show the Accessibility prompt")
+    ap.add_argument("--demo", action="store_true", help="add 2 + 2 in Calculator (presses its buttons)")
     args = ap.parse_args(argv)
-    if not (args.check or args.inspect):
+    if not (args.check or args.inspect or args.demo):
         args.check = True
 
     backend = MacBackend()
@@ -417,8 +1057,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  {k.replace('_', ' '):18} {'on' if v else 'OFF' if v is False else 'unknown'}")
     if not report["accessibility"]:
         print("\nAccessibility is off: System Settings > Privacy & Security > Accessibility > + > that app > on.")
-        if args.inspect:
+        if args.inspect or args.demo:
             return 2
+    if args.demo:
+        print("\nDemo: 2 + 2 in Calculator. Move the mouse to stop it.\n")
+        return demo()
     if args.inspect:
         if args.delay > 0:
             print(f"\nReading the front window in {args.delay:.0f} s: switch to the app now...", flush=True)

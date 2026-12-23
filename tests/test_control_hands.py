@@ -1,0 +1,418 @@
+"""Screen control, Phase 2 (hands): coordinates, keys, safety, stopping, the controller and --demo.
+Everything runs on a fake Mac: no real mouse, keyboard or app is touched."""
+import json
+import threading
+import time
+
+import pytest
+
+from blink.control import mac
+from blink.control.mac import (AppInfo, Display, MacController, Shot, display_at, image_to_screen, parse_keys,
+                               screen_to_image)
+from blink.control.safety import Policy, needs_yes
+from blink.control.stop import StopMonitor, Stopped
+from tests.test_control_mac import FakeBackend, Node, btn
+
+# Chad's real layout: main 2560x1440, a Retina display to the left at a negative origin, a portrait one right.
+MAIN = Display(1, 0, 0, 2560, 1440, 2560, 1440, main=True)
+RETINA = Display(2, -2048, -110, 2048, 1280, 4096, 2560)
+PORTRAIT = Display(3, 2560, -411, 1080, 1920, 1080, 1920)
+
+
+# ---------------------------------------------------------------------------- coordinates
+def test_main_display_scaled_screenshot():
+    shot = Shot(MAIN, None, 1600, 900)               # 2560x1440 shrunk to 1600 wide
+    assert image_to_screen(shot, 800, 450) == (1280, 720)
+    assert image_to_screen(shot, 0, 0) == (0, 0)
+
+
+def test_retina_display_with_negative_origin():
+    shot = Shot(RETINA, None, 1600, 1000)            # 4096x2560 pixels = 2048x1280 points, shrunk
+    assert image_to_screen(shot, 800, 500) == (-1024, 530)
+    assert image_to_screen(shot, 0, 0) == (-2048, -110)
+
+
+def test_portrait_display_above_the_main_top_edge():
+    shot = Shot(PORTRAIT, None, 900, 1600)
+    x, y = image_to_screen(shot, 450, 800)
+    assert (x, y) == (3100, 549)
+    assert display_at([MAIN, RETINA, PORTRAIT], x, y) is PORTRAIT
+
+
+def test_far_edge_stays_on_that_display_and_out_of_range_is_refused():
+    shot = Shot(MAIN, None, 1600, 900)
+    x, y = image_to_screen(shot, 1600, 900)
+    assert display_at([MAIN, RETINA, PORTRAIT], x, y) is MAIN
+    with pytest.raises(ValueError):
+        image_to_screen(shot, 1700, 10)
+
+
+def test_round_trip():
+    shot = Shot(RETINA, None, 1600, 1000)
+    assert screen_to_image(shot, *image_to_screen(shot, 123, 456)) == pytest.approx((123, 456))
+
+
+def test_parse_keys():
+    assert [str(c) for c in parse_keys("cmd+shift+n")] == ["shift+cmd+n"]
+    assert [str(c) for c in parse_keys("cmd+a, delete")] == ["cmd+a", "delete"]
+    assert [str(c) for c in parse_keys("down down enter Esc")] == ["down", "down", "return", "escape"]
+    for bad in ("cmd+", "hyper+a", "cmd+notakey", ""):
+        with pytest.raises(ValueError):
+            parse_keys(bad)
+
+
+# ---------------------------------------------------------------------------- safety
+def app(name, bundle="", pid=100):
+    return AppInfo(pid, name, bundle)
+
+
+@pytest.mark.parametrize("a", [app("1Password 8", "com.1password.1password"), app("Keychain Access"),
+                               app("System Settings", "com.apple.systempreferences"), app("Bitwarden"),
+                               app("Robinhood"), app("Chase Mobile"), app("Electron", "com.github.Electron"),
+                               app("Python", pid=__import__("os").getpid())])
+def test_blocked_apps(a):
+    assert Policy(["Calculator", a.name]).classify(a).kind == "blocked"     # even if listed
+
+
+def test_banking_page_in_an_allowed_browser_is_blocked():
+    p = Policy(["Safari"])
+    assert p.classify(app("Safari"), "Chase Online - Sign in").kind == "blocked"
+    assert p.classify(app("Safari"), "Weather - Lakeland").kind == "allowed"
+
+
+def test_view_only_needs_approval_and_job_approval():
+    p = Policy(["Calculator", "TextEdit", "Calendar", "Notes"])
+    assert p.classify(app("Code", "com.microsoft.VSCode")).kind == "view_only"
+    assert p.classify(app("Terminal", "com.apple.Terminal")).kind == "view_only"
+    assert p.classify(app("Calculator")).kind == "allowed"
+    assert p.classify(app("Barcode Scanner")).kind == "needs_approval"    # whole words: "code" isn't in it
+    assert p.classify(app("Safari")).kind == "needs_approval"
+    p.approve_for_job("Safari")
+    assert p.classify(app("Safari")).kind == "allowed"
+    p.end_job()
+    assert p.classify(app("Safari")).kind == "needs_approval"
+
+
+# ---------------------------------------------------------------------------- spoken yes
+@pytest.mark.parametrize("args,ask", [
+    (dict(app_name="Calculator", label="Delete"), False),          # Calculator's backspace
+    (dict(app_name="Calculator", label="All Clear"), False),
+    (dict(app_name="Calendar", label="Week"), False),
+    (dict(app_name="Mail", label="Delete"), True),
+    (dict(app_name="Messages", label="Send"), True),
+    (dict(app_name="Safari", label="Place Order"), True),
+    (dict(app_name="Notes", label="Move to Trash"), True),
+    (dict(app_name="Settings app", label="Sign Out"), True),
+    (dict(app_name="Messages", keys="return", focused_role="AXTextArea"), True),
+    (dict(app_name="TextEdit", keys="return", focused_role="AXTextArea"), False),
+    (dict(app_name="Safari", keys="return", focused_role="AXTextField"), True),     # might submit a form
+    (dict(app_name="Calculator", keys="return"), False),
+    (dict(app_name="Notes", keys="cmd+return"), True),
+    (dict(app_name="Finder", keys="cmd+delete"), True),
+    (dict(app_name="SomeApp", label="", role="AXButton", known_label=False), True),   # unsure -> ask
+    (dict(app_name="TextEdit", label="Bold"), False),
+])
+def test_needs_yes(args, ask):
+    assert bool(needs_yes(**args)) is ask
+
+
+# ---------------------------------------------------------------------------- fake Mac
+class FakeSystem(FakeBackend):
+    def __init__(self, window, app=AppInfo(42, "Calculator", "com.apple.calculator"), **kw):
+        super().__init__(window, app, **kw)
+        self.events = []
+        self.locked = False
+        self.secure_input = False
+        self.focused = None
+        self.mouse = (500.0, 500.0)
+        self.point_app = app
+        self.shot_size = (1600, 900)
+        self.on_press = None
+
+    def displays(self):
+        return [MAIN, RETINA, PORTRAIT]
+
+    def screen_locked(self):
+        return self.locked
+
+    def secure_input_on(self):
+        return self.secure_input
+
+    def mouse_position(self):
+        return self.mouse
+
+    def app_at(self, x, y):
+        return self.point_app
+
+    def focused_element(self, a):
+        return self.focused
+
+    def press(self, el):
+        if "AXPress" not in el.acts:
+            return False
+        self.events.append(("press", el.attrs.get("AXTitle")))
+        if self.on_press:
+            self.on_press(el)
+        return True
+
+    def focus(self, el):
+        self.events.append(("focus", el.attrs.get("AXTitle")))
+        self.focused = el
+        return True
+
+    def alive(self, el):
+        return True
+
+    def move_mouse(self, x, y):
+        self.events.append(("move", x, y))
+        self.mouse = (x, y)
+
+    def click(self, x, y, count=1):
+        self.events.append(("click", x, y, count))
+        self.mouse = (x, y)
+
+    def scroll(self, dy, dx=0):
+        self.events.append(("scroll", dy, dx))
+
+    def key(self, combo):
+        self.events.append(("key", str(combo)))
+
+    def type_unicode(self, text):
+        self.events.append(("type", text))
+
+    def open_app(self, name):
+        self.events.append(("open", name))
+        return True
+
+    def screenshot(self, display, out_dir, max_px=1600):
+        w, h = self.shot_size
+        return Shot(display, f"/tmp/control-{display.index}.jpg", w, h)
+
+
+class Monitor(StopMonitor):
+    def __init__(self, system, **kw):
+        super().__init__(system.mouse_position, settle=0, **kw)
+
+
+def controller(system, allowed=("Calculator", "TextEdit", "Calendar", "Notes"), log=None):
+    stop = Monitor(system)
+    stop._expected = system.mouse
+    logged = log if log is not None else []
+    c = MacController(system, Policy(list(allowed)), stop, settle=0, sleep=lambda s: None,
+                      action_log=lambda n, a, r: logged.append((n, a, r)))
+    c.logged = logged
+    return c
+
+
+def form_window():
+    return Node("AXWindow", AXTitle="Sign in", children=[
+        Node("AXTextField", actions=(), AXTitle="Email", AXPosition=(100, 100), AXSize=(200, 22)),
+        Node("AXTextField", actions=(), AXSubrole="AXSecureTextField", AXTitle="Password", AXValue="secret",
+             AXPosition=(100, 140), AXSize=(200, 22)),
+        Node("AXButton", actions=(), AXTitle="Pixel thing", AXPosition=(100, 200), AXSize=(40, 20)),
+    ])
+
+
+# ---------------------------------------------------------------------------- the three you asked to see
+def test_refuses_to_type_into_a_password_field():
+    s = FakeSystem(form_window(), AppInfo(7, "TextEdit"))
+    c = controller(s)
+    c.read()
+    pw = next(e for e in c.snapshot.elements if e.secure)
+    r = c.type_text("hunter2", element=pw.index)
+    assert not r.ok and "password field" in r.text
+    # focus already on a password field (no element given)
+    s.focused = form_window().kids[1]
+    r2 = c.type_text("hunter2")
+    assert not r2.ok and "password field" in r2.text
+    # macOS Secure Input on anywhere
+    s.focused, s.secure_input = form_window().kids[0], True
+    r3 = c.type_text("hunter2")
+    assert not r3.ok and "Secure Input" in r3.text
+    assert not [e for e in s.events if e[0] == "type"], "nothing may be typed"
+    assert all("hunter2" not in json.dumps(a) for _, a, _ in c.logged), "typed text never logged"
+
+
+def test_refuses_a_blocked_app():
+    for blocked in (AppInfo(9, "1Password 8", "com.1password.1password"),
+                    AppInfo(9, "System Settings", "com.apple.systempreferences"),
+                    AppInfo(9, "Keychain Access", "com.apple.keychainaccess")):
+        s = FakeSystem(form_window(), blocked)
+        c = controller(s, allowed=("Calculator", blocked.name))
+        for r in (c.read(), c.click(element=1), c.type_text("x"), c.press_keys("return"), c.screenshot()):
+            assert not r.ok and "Refused" in r.text and "off limits" in r.text
+        assert not s.events
+        assert not c.open_app(blocked.name).ok
+
+
+def test_stops_when_chad_moves_the_mouse():
+    s = FakeSystem(form_window(), AppInfo(7, "TextEdit"))
+    c = controller(s)
+    stopped = []
+    c.stop.on_stop(stopped.append)
+    c.read()
+    btn_el = next(e for e in c.snapshot.elements if e.label == "Pixel thing")
+    assert c.click(element=btn_el.index).ok              # BLINK's own mouse click (no AXPress)
+    c.stop.check_mouse()
+    assert not c.stop.stopped, "BLINK's own mouse move must not count"
+    s.mouse = (s.mouse[0] + 40, s.mouse[1])               # Chad grabs the mouse
+    c.stop.check_mouse()
+    assert c.stop.stopped and stopped == ["you moved the mouse"]
+    with pytest.raises(Stopped):
+        c.click(element=btn_el.index)
+    assert [e for e in s.events if e[0] == "click"].__len__() == 1
+
+
+def test_mouse_stop_within_half_a_second_with_the_real_thread():
+    pos = [(10.0, 10.0)]
+    m = StopMonitor(lambda: pos[0], poll=0.05)
+    hit = threading.Event()
+    m.on_stop(lambda r: hit.set())
+    m.start()
+    try:
+        time.sleep(0.15)
+        assert not m.stopped
+        pos[0] = (300.0, 10.0)
+        moved = time.monotonic()
+        assert hit.wait(0.5) and time.monotonic() - moved < 0.5
+    finally:
+        m.close()
+
+
+# ---------------------------------------------------------------------------- controller
+def test_press_prefers_accessibility_over_the_mouse():
+    s = FakeSystem(Node("AXWindow", children=[btn("Add", 10, 10)]))
+    c = controller(s)
+    c.read()
+    r = c.click(element=1)
+    assert r.ok and r.text == 'Pressed [1] "Add".' and s.events == [("press", "Add")]
+    assert "App: Calculator" in r.report()
+
+
+def test_view_only_and_needs_approval_and_locked():
+    s = FakeSystem(form_window(), AppInfo(5, "Code", "com.microsoft.VSCode"))
+    c = controller(s)
+    assert c.read().ok
+    assert "view-only" in c.click(element=1).text
+    s.app = AppInfo(6, "Safari", "com.apple.Safari")
+    r = c.click(element=1)
+    assert not r.ok and r.needs_approval == "Safari"
+    s.app, s.locked = AppInfo(7, "TextEdit"), True
+    assert "locked" in c.read().text and not s.events
+
+
+def test_coordinate_click_maps_through_the_screenshot_and_checks_the_app_there():
+    s = FakeSystem(form_window(), AppInfo(7, "TextEdit"))
+    s.shot_size = (1600, 1000)
+    c = controller(s)
+    assert "screenshot" in c.click(x=10, y=10).text.lower()
+    assert c.screenshot(display=2).ok
+    r = c.click(x=800, y=500, display=2)
+    assert r.ok and ("click", -1024.0, 530.0, 1) in s.events
+    s.point_app = AppInfo(9, "Keychain Access", "com.apple.keychainaccess")   # something blocked behind
+    r = c.click(x=100, y=100, display=2)
+    assert not r.ok and "off limits" in r.text
+
+
+def test_typing_logs_length_only_and_types_into_focused_field():
+    s = FakeSystem(form_window(), AppInfo(7, "TextEdit"))
+    c = controller(s)
+    c.read()
+    email = next(e for e in c.snapshot.elements if e.label == "Email")
+    r = c.type_text("chad@example.com", element=email.index)
+    assert r.ok and ("type", "chad@example.com") in s.events and "16 characters" in r.text
+    name, args, _ = c.logged[-1]
+    assert name == "type_text" and args["text_len"] == 16 and "text" not in args
+
+
+def test_refuses_typing_when_focus_is_unknown():
+    s = FakeSystem(form_window(), AppInfo(7, "TextEdit"))
+    c = controller(s)
+    r = c.type_text("hello")
+    assert not r.ok and "can't tell which field" in r.text
+
+
+def test_blinks_own_escape_does_not_stop_but_chads_does():
+    watch = []
+    s = FakeSystem(form_window(), AppInfo(7, "TextEdit"))
+    c = controller(s)
+    c.stop._set_escape_watch = watch.append
+    c.stop._running.set()
+    pressed_during = []
+    orig_key = s.key
+
+    def key(combo):
+        c.stop.escape_pressed()          # the orb reports BLINK's own Esc
+        pressed_during.append(list(watch))
+        orig_key(combo)
+    s.key = key
+    assert c.press_keys("escape").ok and not c.stop.stopped
+    assert pressed_during[0][-1] is False and watch[-1] is True     # shortcut paused around it, then back
+    c.stop._own_escape_until = 0
+    c.stop.escape_pressed()                                         # Chad presses Esc
+    assert c.stop.stopped and c.stop.reason == "you pressed Escape"
+
+
+def test_scroll_and_wait_and_open_app():
+    s = FakeSystem(form_window(), AppInfo(7, "TextEdit"))
+    c = controller(s)
+    c.read()
+    assert c.scroll("down", 5, element=1).ok and ("scroll", -5, 0) in s.events
+    assert not c.scroll("sideways").ok
+    assert c.wait(0.2).ok
+    assert c.open_app("Notes").ok and ("open", "Notes") in s.events
+    assert c.open_app("Safari").needs_approval == "Safari"
+
+
+# ---------------------------------------------------------------------------- --demo
+class FakeCalculator:
+    """Calculator that keeps its last calculation until All Clear, like the real one."""
+
+    def __init__(self):
+        self.display = Node("AXStaticText", actions=(), AXValue="10,949", AXPosition=(2186, 317), AXSize=(97, 36))
+        self.entry, self.acc, self.op = "10949", 0, None
+        labels = ["All Clear", "7", "8", "9", "4", "5", "6", "1", "2", "3", "Add", "0", "Equals"]
+        self.buttons = [btn(lab, 2073 + (i % 4) * 54, 361 + (i // 4) * 54) for i, lab in enumerate(labels)]
+        self.window = Node("AXWindow", AXTitle="Calculator", children=[self.display, *self.buttons])
+        self.cleared = False
+
+    def press(self, el):
+        lab = el.attrs["AXTitle"]
+        if lab == "All Clear":
+            self.entry, self.acc, self.op, self.cleared = "0", 0, None, True
+        elif lab.isdigit():
+            self.entry = lab if self.entry in ("0", "") or self.op == "new" else self.entry + lab
+            if self.op == "new":
+                self.op = "add"
+        elif lab == "Add":
+            self.acc, self.op = int(self.entry), "new"
+        elif lab == "Equals":
+            self.entry, self.op = str(self.acc + int(self.entry)), None
+        self.display.attrs["AXValue"] = self.entry
+
+
+def test_demo_clears_first_adds_and_confirms_four():
+    calc = FakeCalculator()
+    s = FakeSystem(calc.window)
+    s.on_press = calc.press
+    lines = []
+    assert mac.demo(s, out=lines.append, pause=0, sleep=lambda t: None) == 0
+    assert [e[1] for e in s.events if e[0] == "press"] == ["All Clear", "2", "Add", "2", "Equals"]
+    assert calc.cleared and lines[-1] == "Calculator shows: 4"
+
+
+def test_demo_stops_when_the_mouse_moves_mid_way():
+    calc = FakeCalculator()
+    s = FakeSystem(calc.window)
+    presses = []
+
+    def press(el):
+        calc.press(el)
+        presses.append(el)
+        if len(presses) == 2:
+            s.mouse = (s.mouse[0] + 100, s.mouse[1])        # Chad moves the mouse after "2"
+    s.on_press = press
+    lines = []
+    code = mac.demo(s, out=lines.append, pause=0.3, sleep=time.sleep)
+    assert code == 4 and lines[-1] == "Stopped: you moved the mouse."
+    assert len(presses) == 2

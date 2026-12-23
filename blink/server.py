@@ -138,6 +138,9 @@ class UIServer:
             self.app.agent.cancel()
             self.app.agent.pending = None
             machine.set("idle")
+        elif t == "esc":
+            from blink.control.stop import escape_from_ui
+            escape_from_ui()            # stops a screen-control job if one is running
         elif t == "snapshot":
             await ws.send(json.dumps(await self.snapshot(), default=str))
         elif t == "quit":
