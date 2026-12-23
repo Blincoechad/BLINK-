@@ -1159,9 +1159,10 @@ class MacController:
                                          "shortcuts. Click into the field first.")
         return app, el, None
 
-    def _still_target(self, app: Any, el: Any) -> ActionResult | None:
-        """Right before each burst of keys: same app frontmost, same field focused, nothing popped up."""
-        now_app, now_el, refused = self._keyboard_target()
+    def _still_target(self, app: Any, el: Any, require_field: bool = True) -> ActionResult | None:
+        """Right before each burst of keys: same app frontmost, same field focused, nothing popped up.
+        Shortcuts (press_keys) pass require_field=False: they don't need a text field to have focus."""
+        now_app, now_el, refused = self._keyboard_target(require_field=require_field)
         if refused:
             return refused
         if now_app.pid != app.pid:
@@ -1232,7 +1233,8 @@ class MacController:
             return self._done("press_keys", args, refused)
         for combo in combos:
             self.stop.check()
-            refused = self._still_target(app, target) if target is not None else self._front_only(app)
+            refused = (self._still_target(app, target, require_field=False) if target is not None
+                       else self._front_only(app))
             if refused:
                 return self._done("press_keys", args, refused)
             if combo.key == "escape" and not combo.modifiers:

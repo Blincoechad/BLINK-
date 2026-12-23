@@ -111,6 +111,9 @@ When done, reply with ONE short spoken sentence for Chad saying what you did (no
 "Calendar's on week view." If you couldn't, say what stopped you."""
 
 
+CHANGED = "Something changed on screen since I asked. "
+
+
 @dataclass
 class JobResult:
     kind: str                  # done | stopped | confirm | refused | error
@@ -205,8 +208,8 @@ class ControlJob:
             self._pause_clock()
             self.monitor.close()
             self.state = "paused"
-            self.pending = PendingStep(step.action, step.args, f"Something changed on screen since I asked. "
-                                       f"{step.question}", self._identity_now(step), step.approve_app,
+            base = step.question.removeprefix(CHANGED)
+            self.pending = PendingStep(step.action, step.args, CHANGED + base, self._identity_now(step), step.approve_app,
                                        private=step.private)
             return JobResult("confirm", self.pending.question, self.pending.question, private=step.private)
         self.pending = None
@@ -595,6 +598,10 @@ class ControlJob:
         app = c.sys.focused_app()
         ident = {"app_pid": app.pid if app else None, "app": app.name if app else "",
                  "window": c._window_title(app) if app else ""}
+        if app is not None and is_editor(app.name, app.bundle_id or ""):
+            # Terminal and editor titles change by themselves (running command, size, Claude Code's spinner):
+            # for them "same window" means the same window element, not the same title.
+            ident["window_ref"] = c.sys.window(app)
         el = self._element(args.get("element"))
         if el is not None:
             ident["element"] = {"role": el.role, "label": el.label, "position": el.position}
@@ -620,7 +627,12 @@ class ControlJob:
         c.read()
         app = c.sys.focused_app()
         ident = step.identity
-        if app is None or app.pid != ident.get("app_pid") or c._window_title(app) != ident.get("window"):
+        if app is None or app.pid != ident.get("app_pid"):
+            return True
+        if ident.get("window_ref") is not None:
+            if not c.sys.same_element(c.sys.window(app), ident["window_ref"]):
+                return True
+        elif c._window_title(app) != ident.get("window"):
             return True
         want = ident.get("element")
         if want:

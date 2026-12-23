@@ -397,3 +397,47 @@ def test_refusals_say_the_reason_and_what_to_do():
     s.focused = None
     s.focus = lambda el: True
     assert "Click into the field" in c.type_text("x").text or "couldn't confirm" in c.type_text("x", element=email.index).text
+
+
+# ---------------------------------------------------------------------------- live-check fixes (2026-12-23)
+async def test_yes_in_a_terminal_whose_title_keeps_changing_still_runs(tmp_path, scfg):
+    """Claude Code and running commands rewrite Terminal's title constantly: that alone isn't 'changed'."""
+    rig = Rig(tmp_path, scfg, editor_window(), TERMINAL, [
+        {"calls": [{"tool": "read_window"}, {"tool": "press_keys", "args": {"keys": "ctrl+c"}}], "final": "unused"},
+        {"calls": [], "final": "Stopped caffeinate."}])
+    rig.sys.focused = rig.sys.win.kids[0]
+    r = await session.operate("stop caffeinate in terminal", scfg, **rig.kwargs())
+    assert r.kind == "confirm" and r.question.startswith("I'd press ctrl+c in Terminal")
+    rig.sys.win.attrs["AXTitle"] = "✳ Claude Code — caffeinate -di — 158×57"      # title moved on by itself
+    r2 = await session.resume_current()
+    assert (r2.kind, r2.text) == ("done", "Stopped caffeinate.")
+    assert [e for e in rig.sys.events if e[0] == "key"]
+
+
+async def test_a_different_terminal_window_still_asks_again_without_repeating_itself(tmp_path, scfg):
+    rig = Rig(tmp_path, scfg, editor_window(), TERMINAL, [
+        {"calls": [{"tool": "read_window"}, {"tool": "press_keys", "args": {"keys": "ctrl+c"}}], "final": "unused"}])
+    rig.sys.focused = rig.sys.win.kids[0]
+    r = await session.operate("stop it", scfg, **rig.kwargs())
+    assert r.kind == "confirm"
+    for _ in range(2):                            # another Terminal window comes to the front, twice
+        rig.sys.win = editor_window()
+        rig.sys.focused = rig.sys.win.kids[0]
+        again = await session.resume_current()
+        assert again.kind == "confirm" and again.question.count("Something changed") == 1
+    assert not [e for e in rig.sys.events if e[0] == "key"]
+    await session.cancel_current()
+
+
+def test_shortcuts_work_when_a_list_not_a_text_field_has_focus():
+    """Finder at 13:19:46: cmd+option+w was refused because a file list had focus."""
+    from tests.test_control_hands import controller
+    win = Node("AXWindow", AXTitle="Downloads", children=[
+        Node("AXOutline", actions=(), AXDescription="list view", AXPosition=(100, 100), AXSize=(400, 300))])
+    s = FakeSystem(win, AppInfo(11, "Finder", "com.apple.finder"))
+    s.focused = win.kids[0]
+    c = controller(s, allowed=("*",))
+    c.read()
+    r = c.press_keys("cmd+option+w")
+    assert r.ok and [e for e in s.events if e[0] == "key"]
+    assert not c.type_text("hello").ok, "typing still needs a real text field"
