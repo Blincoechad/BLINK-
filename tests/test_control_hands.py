@@ -416,3 +416,19 @@ def test_demo_stops_when_the_mouse_moves_mid_way():
     code = mac.demo(s, out=lines.append, pause=0.3, sleep=time.sleep)
     assert code == 4 and lines[-1] == "Stopped: you moved the mouse."
     assert len(presses) == 2
+
+
+def test_demo_reads_the_answer_right_after_equals():
+    calc = FakeCalculator()
+    s = FakeSystem(calc.window)
+    presses = []
+
+    def press(el):
+        calc.press(el)
+        presses.append(el.attrs["AXTitle"])
+        if presses[-1] == "Equals":
+            s.mouse = (s.mouse[0] + 100, s.mouse[1])     # a move after the last press can't spoil the answer
+    s.on_press = press
+    lines = []
+    assert mac.demo(s, out=lines.append, pause=0.3, sleep=time.sleep) == 0
+    assert lines[-1] == "Calculator shows: 4"

@@ -499,6 +499,15 @@ def parse_keys(spec: str) -> list[KeyCombo]:
 # ---------------------------------------------------------------------------- real hands
 OUR_EVENT_TAG = 0x424C4E4B   # "BLNK": stamped on every event BLINK posts (event source user data)
 
+# Processes whose on-screen windows mean a system dialog is up (password prompts, permission
+# requests, alerts). While one shows, BLINK doesn't type, press keys or click.
+SYSTEM_DIALOG_OWNERS = {
+    "securityagent", "usernotificationcenter", "coreservicesuiagent", "coreautha", "universalaccessauthwarn",
+    "tccd", "authenticationservicesagent", "localauthenticationremoteservice", "screensaverengine",
+    "corelocationagent", "bluetoothuiserver", "nbagent", "softwareupdatenotificationmanager", "installer",
+    "keychain access", "system settings", "loginwindow", "screen time", "passwords",
+}
+
 
 class MacSystem(MacBackend):
     """MacBackend plus real input: mouse, keyboard, scroll, displays, screenshots, lock state."""
@@ -547,6 +556,28 @@ class MacSystem(MacBackend):
         err, pid = AX.AXUIElementGetPid(el, None)
         return self._app_info(pid) if err == AX.kAXErrorSuccess else None
 
+    def is_frontmost(self, app: AppInfo) -> bool | None:
+        """Does this app have keyboard focus? (per-app query: works under launchd). None = unknown."""
+        AX = self.AX
+        el = AX.AXUIElementCreateApplication(app.pid)
+        AX.AXUIElementSetMessagingTimeout(el, self.MESSAGING_TIMEOUT)
+        err, v = AX.AXUIElementCopyAttributeValue(el, "AXFrontmost", None)
+        return bool(v) if err == AX.kAXErrorSuccess else None
+
+    def system_dialog(self) -> str:
+        """Name of the process showing a system dialog right now, or ""."""
+        Q = self.Q
+        wins = Q.CGWindowListCopyWindowInfo(Q.kCGWindowListOptionOnScreenOnly, Q.kCGNullWindowID) or []
+        for w in wins:
+            owner = str(w.get("kCGWindowOwnerName") or "")
+            # Background windows (loginwindow, Window Server) sit at hugely negative levels: ignore them.
+            if owner.lower() in SYSTEM_DIALOG_OWNERS and int(w.get("kCGWindowLayer", 0)) >= 0:
+                return owner
+        return ""
+
+    def same_element(self, a: Any, b: Any) -> bool:
+        return a is not None and b is not None and a == b      # CFEqual on accessibility elements
+
     def focused_element(self, app: AppInfo) -> Any:
         AX = self.AX
         app_el = AX.AXUIElementCreateApplication(app.pid)
@@ -571,10 +602,15 @@ class MacSystem(MacBackend):
             ra.activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
 
     # ---- raw input (every event is stamped as ours)
-    def _post(self, ev: Any) -> None:
+    def _post(self, ev: Any, pid: int | None = None) -> None:
+        """Post an event stamped as ours. With a pid, keys go to that process only, never to whatever
+        else might have focus; without one (mouse events), it goes through the system as usual."""
         Q = self.Q
         Q.CGEventSetIntegerValueField(ev, Q.kCGEventSourceUserData, OUR_EVENT_TAG)
-        Q.CGEventPost(Q.kCGHIDEventTap, ev)
+        if pid is not None and hasattr(Q, "CGEventPostToPid"):
+            Q.CGEventPostToPid(pid, ev)
+        else:
+            Q.CGEventPost(Q.kCGHIDEventTap, ev)
 
     def move_mouse(self, x: float, y: float) -> None:
         Q = self.Q
@@ -595,7 +631,7 @@ class MacSystem(MacBackend):
         Q = self.Q
         self._post(Q.CGEventCreateScrollWheelEvent(None, Q.kCGScrollEventUnitLine, 2, dy, dx))
 
-    def key(self, combo: KeyCombo) -> None:
+    def key(self, combo: KeyCombo, pid: int | None = None) -> None:
         Q = self.Q
         flags = 0
         for m in combo.modifiers:
@@ -606,20 +642,20 @@ class MacSystem(MacBackend):
         for down in (True, False):
             ev = Q.CGEventCreateKeyboardEvent(None, code, down)
             Q.CGEventSetFlags(ev, flags)
-            self._post(ev)
+            self._post(ev, pid)
         time.sleep(0.02)
 
-    def type_unicode(self, text: str) -> None:
+    def type_unicode(self, text: str, pid: int | None = None) -> None:
         Q = self.Q
         for line_no, line in enumerate(text.split("\n")):
             if line_no:
-                self.key(KeyCombo("return"))
+                self.key(KeyCombo("return"), pid)
             for i in range(0, len(line), 16):          # macOS takes at most ~20 characters per event
                 chunk = line[i:i + 16]
                 for down in (True, False):
                     ev = Q.CGEventCreateKeyboardEvent(None, 0, down)
                     Q.CGEventKeyboardSetUnicodeString(ev, len(chunk.encode("utf-16-le")) // 2, chunk)
-                    self._post(ev)
+                    self._post(ev, pid)
                 time.sleep(0.01)
 
     # ---- apps & screenshots
@@ -693,6 +729,10 @@ class MacController:
         self.stop.check()
         if self.sys.screen_locked():
             return ActionResult(False, "The screen is locked, so I won't touch anything.")
+        if write:
+            dialog = self.sys.system_dialog()
+            if dialog:
+                return ActionResult(False, f"Refused: a system dialog from {dialog} is showing. I won't act over it.")
         app = self.sys.focused_app()
         verdict = self.policy.classify(app, self._window_title(app))
         if not verdict.can_read:
@@ -788,9 +828,48 @@ class MacController:
         if refused:
             return self._done(name, args, refused)
         self.stop.check()
+        dialog = self.sys.system_dialog()
+        if dialog:
+            return self._done(name, args, ActionResult(False, f"Refused: a system dialog from {dialog} just appeared."))
         with self.stop.own_mouse_move(px, py):
             self.sys.click(px, py, 2 if double else 1)
         return self._after(name, args, f"{'Double-clicked' if double else 'Clicked'} {what}.")
+
+    TYPE_CHUNK = 16     # characters typed between focus re-checks
+
+    def _keyboard_target(self, require_field: bool = True) -> tuple[Any, Any, ActionResult | None]:
+        """
+        Who would receive keystrokes right now? The app must be confirmed frontmost (keyboard focus,
+        not just the top window), with a readable, non-secure focused element and no system dialog.
+        Anything unconfirmed is a refusal, never a guess.
+        """
+        dialog = self.sys.system_dialog()
+        if dialog:
+            return None, None, ActionResult(False, f"Refused: a system dialog from {dialog} is showing.")
+        if self.sys.secure_input_on():
+            return None, None, ActionResult(False, "Refused: a password field is active (macOS Secure Input is on).")
+        app = self.sys.focused_app()
+        if app is None or self.sys.is_frontmost(app) is not True:
+            return None, None, ActionResult(False, "Refused: I can't confirm which app has keyboard focus.")
+        el = self.sys.focused_element(app)
+        if el is None:
+            if not require_field:
+                return app, None, None            # a shortcut can go to an app with no focused field
+            return app, None, ActionResult(False, "Refused: I can't tell which field has focus, so I won't type.")
+        if str(self.sys.attrs(el, ["AXSubrole"]).get("AXSubrole") or "") in SECURE_SUBROLES:
+            return app, el, ActionResult(False, "Refused: that's a password field. I never type into those.")
+        return app, el, None
+
+    def _still_target(self, app: Any, el: Any) -> ActionResult | None:
+        """Right before each burst of keys: same app frontmost, same field focused, nothing popped up."""
+        now_app, now_el, refused = self._keyboard_target()
+        if refused:
+            return refused
+        if now_app.pid != app.pid:
+            return ActionResult(False, f"Refused: keyboard focus moved to {now_app.name}.")
+        if el is not None and not self.sys.same_element(now_el, el):
+            return ActionResult(False, "Refused: the focused field changed.")
+        return None
 
     def type_text(self, text: str, element: int | None = None) -> ActionResult:
         args = {"text_len": len(text), "element": element}
@@ -811,11 +890,21 @@ class MacController:
                 with self.stop.own_mouse_move(cx, cy):
                     self.sys.click(cx, cy)
             self.sleep(0.1)
-        refused = self._secure_focus()
+        app, target, refused = self._keyboard_target()
         if refused:
             return self._done("type_text", args, refused)
-        self.stop.check()
-        self.sys.type_unicode(text)
+        if element is not None and not self.sys.same_element(target, el.ref):
+            return self._done("type_text", args, ActionResult(False, f"Refused: I couldn't confirm [{element}] has focus."))
+        typed = 0
+        for i in range(0, len(text), self.TYPE_CHUNK):
+            self.stop.check()
+            refused = self._still_target(app, target)
+            if refused:
+                refused.text += f" Typed {typed} of {len(text)} characters, then stopped."
+                return self._done("type_text", args, refused)
+            chunk = text[i:i + self.TYPE_CHUNK]
+            self.sys.type_unicode(chunk, pid=app.pid)
+            typed += len(chunk)
         return self._after("type_text", args, f"Typed {len(text)} characters.")
 
     def press_keys(self, keys: str) -> ActionResult:
@@ -827,13 +916,19 @@ class MacController:
         refused = self._guard(WRITE)
         if refused:
             return self._done("press_keys", args, refused)
+        app, target, refused = self._keyboard_target(require_field=False)
+        if refused:
+            return self._done("press_keys", args, refused)
         for combo in combos:
             self.stop.check()
+            refused = self._still_target(app, target) if target is not None else self._front_only(app)
+            if refused:
+                return self._done("press_keys", args, refused)
             if combo.key == "escape" and not combo.modifiers:
                 with self.stop.own_escape():
-                    self.sys.key(combo)
+                    self.sys.key(combo, pid=app.pid)
             else:
-                self.sys.key(combo)
+                self.sys.key(combo, pid=app.pid)
         return self._after("press_keys", args, f"Pressed {', '.join(map(str, combos))}.")
 
     def scroll(self, direction: str, amount: int = 3, element: int | None = None, x: float | None = None,
@@ -931,6 +1026,18 @@ class MacController:
         pos, size = _pair(a.get("AXPosition")), _pair(a.get("AXSize"))
         return (pos[0] + size[0] / 2, pos[1] + size[1] / 2) if pos and size else None
 
+    def _front_only(self, app: Any) -> ActionResult | None:
+        """Key presses with no focused field: still the same app frontmost, no dialog, no Secure Input."""
+        dialog = self.sys.system_dialog()
+        if dialog:
+            return ActionResult(False, f"Refused: a system dialog from {dialog} is showing.")
+        if self.sys.secure_input_on():
+            return ActionResult(False, "Refused: a password field is active (macOS Secure Input is on).")
+        now = self.sys.focused_app()
+        if now is None or now.pid != app.pid or self.sys.is_frontmost(app) is not True:
+            return ActionResult(False, "Refused: keyboard focus moved away from the app I checked.")
+        return None
+
     def _secure_focus(self) -> ActionResult | None:
         """Refuse to type when a password field has focus, or when we can't tell what has focus."""
         if self.sys.secure_input_on():
@@ -988,7 +1095,8 @@ def demo(system: Any = None, out=print, pause: float = 1.0, sleep: Any = time.sl
         if not r.ok:
             return 1
         snap = r.snapshot or ctrl.read().snapshot
-        for label in (("All Clear", "Clear"), ("2",), ("Add",), ("2",), ("Equals",)):
+        steps = (("All Clear", "Clear"), ("2",), ("Add",), ("2",), ("Equals",))
+        for step_no, label in enumerate(steps, 1):
             el = next((e for e in (snap.elements if snap else []) if e.role == "AXButton" and e.label in label), None)
             if el is None:
                 where = f"{snap.app.name if snap and snap.app else 'no app'}: " + ", ".join(
@@ -1000,6 +1108,8 @@ def demo(system: Any = None, out=print, pause: float = 1.0, sleep: Any = time.sl
             if not r.ok:
                 return 1
             snap = r.snapshot
+            if step_no == len(steps):
+                break                              # no pause after the last press: read the answer
             end = time.monotonic() + pause
             while time.monotonic() < end:          # stop-aware pause between presses
                 stop.check()
