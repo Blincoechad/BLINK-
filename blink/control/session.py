@@ -112,8 +112,8 @@ class PendingStep:
 
 @dataclass
 class JobLimits:
-    max_actions: int = 25
-    max_seconds: float = 120.0
+    max_actions: int = 40
+    max_seconds: float = 240.0
     paused_grace: float = 20.0   # seconds a paused job's process may take to wind down before it's killed
 
 
@@ -448,18 +448,19 @@ class ControlJob:
                 if target is not None:
                     reason = needs_yes(target.name, role="AXButton", known_label=False)
         elif action == "press_keys":
-            role = self._focused_role(app)
+            role, flabel = self._focused(app)
             try:
                 combos = parse_keys(str(args.get("keys", "")))
             except ValueError:
                 combos = []
             for combo in combos:
-                reason = needs_yes(app_name, keys=str(combo), focused_role=role)
+                reason = needs_yes(app_name, keys=str(combo), focused_role=role, focused_label=flabel)
                 if reason:
                     break
         elif action == "type_text" and "\n" in str(args.get("text", "")):
             el = self._element(args.get("element"))
-            reason = needs_yes(app_name, keys="return", focused_role=el.role if el else self._focused_role(app))
+            role, flabel = (el.role, el.label) if el else self._focused(app)
+            reason = needs_yes(app_name, keys="return", focused_role=role, focused_label=flabel)
         if not reason:
             return "", {}, ""
         question = reason[0].upper() + reason[1:] + ". Shall I go ahead, sir?"
@@ -471,9 +472,22 @@ class ControlJob:
             return None
         return next((e for e in snap.elements if e.index == index), None)
 
-    def _focused_role(self, app) -> str:
+    def _focused(self, app) -> tuple[str, str]:
+        """Role and label of the focused element ("AXSearchField" for search fields, whatever their role)."""
         el = self.ctrl.sys.focused_element(app) if app else None
-        return str(self.ctrl.sys.attrs(el, ["AXRole"]).get("AXRole") or "") if el is not None else ""
+        if el is None:
+            return "", ""
+        a = self.ctrl.sys.attrs(el, ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXPlaceholderValue",
+                                     "AXIdentifier"])
+        role = str(a.get("AXRole") or "")
+        if a.get("AXSubrole") == "AXSearchField":
+            role = "AXSearchField"
+        label = " ".join(str(a.get(k) or "") for k in ("AXTitle", "AXDescription", "AXPlaceholderValue",
+                                                         "AXIdentifier")).strip()
+        return role, label
+
+    def _focused_role(self, app) -> str:
+        return self._focused(app)[0]
 
     def _identity_for(self, action: str, args: dict) -> dict:
         """What must still be true for an approved step to run: same app, window and target."""

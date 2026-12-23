@@ -167,6 +167,9 @@ def read_window(backend: Backend, app: AppInfo | None = None, limits: Limits | N
     # Breadth-first, so shallow controls (toolbar, tabs, main buttons) are listed before a long sidebar
     # list can use up the budget. The final list is sorted top-to-bottom, left-to-right.
     queue: deque[tuple[Any, int]] = deque([(win, 0)])
+    menus = getattr(backend, "open_menus", None)
+    for m in (menus(app) if menus else []):         # an open context menu or menu-bar menu lists first
+        queue.appendleft((m, 1))
     visited = 0
     while queue:
         if clock() - started > lim.max_seconds:
@@ -377,6 +380,22 @@ class MacBackend:
         if not ok:
             return None
         return (s.x, s.y) if name == "AXPosition" else (s.width, s.height)
+
+    def open_menus(self, app: AppInfo) -> list[Any]:
+        """Menus open right now (a context menu, or a menu pulled down from the menu bar)."""
+        AX = self.AX
+        app_el = AX.AXUIElementCreateApplication(app.pid)
+        AX.AXUIElementSetMessagingTimeout(app_el, self.MESSAGING_TIMEOUT)
+        out = []
+        for kid in self.children(app_el):
+            if self.attrs(kid, ["AXRole"]).get("AXRole") == "AXMenu":
+                out.append(kid)
+        err, bar = AX.AXUIElementCopyAttributeValue(app_el, "AXMenuBar", None)
+        if err == AX.kAXErrorSuccess and bar is not None:
+            for item in self.children(bar):
+                if self.attrs(item, ["AXSelected"]).get("AXSelected"):
+                    out.extend(k for k in self.children(item) if self.attrs(k, ["AXRole"]).get("AXRole") == "AXMenu")
+        return out
 
     def children(self, el: Any) -> list[Any]:
         AX = self.AX
@@ -873,8 +892,13 @@ class MacController:
             if not require_field:
                 return app, None, None            # a shortcut can go to an app with no focused field
             return app, None, ActionResult(False, "Refused: I can't tell which field has focus, so I won't type.")
-        if str(self.sys.attrs(el, ["AXSubrole"]).get("AXSubrole") or "") in SECURE_SUBROLES:
+        a = self.sys.attrs(el, ["AXRole", "AXSubrole"])
+        if str(a.get("AXSubrole") or "") in SECURE_SUBROLES:
             return app, el, ActionResult(False, "Refused: that's a password field. I never type into those.")
+        if require_field and str(a.get("AXRole") or "") not in TYPABLE_ROLES:
+            # Without a text field, letters act as shortcuts (in Gmail one key archives or deletes).
+            return app, el, ActionResult(False, "Refused: no text field has focus, so typed letters could act as "
+                                         "shortcuts. Click into the field first.")
         return app, el, None
 
     def _still_target(self, app: Any, el: Any) -> ActionResult | None:
@@ -899,6 +923,9 @@ class MacController:
                 return self._done("type_text", args, err)
             if el.secure:
                 return self._done("type_text", args, ActionResult(False, "Refused: that's a password field. I never type into those."))
+            if el.role not in TYPABLE_ROLES:
+                return self._done("type_text", args, ActionResult(
+                    False, f"Refused: [{element}] is a {el.role}, not a text field, so I won't type into it."))
             if not self.sys.focus(el.ref) and el.center:
                 cx, cy = el.center
                 refused = self._guard_point(cx, cy)

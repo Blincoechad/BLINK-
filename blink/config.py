@@ -93,8 +93,8 @@ class Settings:
     # Apps BLINK may operate without asking first. Others need a spoken yes (good for one job).
     screen_control_apps: list[str] = field(default_factory=lambda: _list("SCREEN_CONTROL_APPS") or
                                            ["Calculator", "TextEdit", "Calendar", "Notes"])
-    screen_control_max_actions: int = field(default_factory=lambda: _int("SCREEN_CONTROL_MAX_ACTIONS", 25))
-    screen_control_max_seconds: int = field(default_factory=lambda: _int("SCREEN_CONTROL_MAX_SECONDS", 120))
+    screen_control_max_actions: int = field(default_factory=lambda: _int("SCREEN_CONTROL_MAX_ACTIONS", 40))
+    screen_control_max_seconds: int = field(default_factory=lambda: _int("SCREEN_CONTROL_MAX_SECONDS", 240))
     # Claude Code model that runs a job; empty = CLAUDE_CODE_MODEL.
     screen_control_model: str = field(default_factory=lambda: _str("SCREEN_CONTROL_MODEL"))
 

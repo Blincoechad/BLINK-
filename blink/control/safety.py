@@ -5,7 +5,7 @@ whatever the model asks for.
   blocked       never read or operated: password managers, Keychain Access, System Settings,
                 banking / trading apps and sites, BLINK's own windows
   view_only     may be read and screenshotted, never clicked or typed into: terminals, code editors
-  allowed       on SCREEN_CONTROL_APPS, or approved aloud for this job
+  allowed       on SCREEN_CONTROL_APPS (or that list is "*"), or approved aloud for this job
   needs_approval  anything else: BLINK asks "yes" first (that approval lasts one job)
 """
 from __future__ import annotations
@@ -103,6 +103,8 @@ class Policy:
 
     def _listed(self, app: "AppInfo") -> bool:
         names = {a.strip().lower() for a in self.allowed_apps if a.strip()} | self.approved
+        if "*" in names:            # any app; blocked and view-only were already ruled out in classify()
+            return True
         return app.name.lower() in names or (app.bundle_id or "").lower() in names
 
 
@@ -112,15 +114,23 @@ def _has_word(text: str, words: tuple[str, ...]) -> bool:
 
 
 # ---------------------------------------------------------------------------- spoken yes
-# Labels that send, post, submit, buy, delete, overwrite or change an account.
+# Labels that send, post, submit, buy, delete, overwrite, install, download or change an account.
 RISKY_WORDS = (
     "send", "send now", "post", "publish", "tweet", "reply", "reply all", "forward", "submit", "confirm",
-    "buy", "purchase", "pay", "place order", "order", "checkout", "check out", "subscribe", "unsubscribe",
-    "donate", "transfer", "delete", "remove", "erase", "trash", "move to trash", "empty trash", "discard",
-    "overwrite", "replace", "don't save", "revert", "sign out", "log out", "logout", "sign in", "log in",
+    "buy", "buy now", "purchase", "pay", "place order", "order", "checkout", "check out", "add to cart", "add to bag",
+    "subscribe", "unsubscribe", "donate", "transfer", "delete", "remove", "erase", "trash", "move to trash",
+    "move to bin", "empty trash", "empty bin", "discard", "overwrite", "replace", "don't save", "revert", "save",
+    "save as", "rename", "sign out", "log out", "logout", "sign in", "log in", "sign up", "register",
     "change password", "reset", "deactivate", "close account", "share", "invite", "accept", "decline",
-    "upload", "install", "uninstall", "allow", "grant", "approve", "book", "reserve", "schedule send",
+    "upload", "download", "install", "uninstall", "update", "upgrade", "allow", "grant", "approve", "book",
+    "reserve", "schedule send", "comment", "follow", "unfollow", "repost", "retweet", "like", "vote", "rsvp",
+    "join", "eject", "restore",
 )
+# Whole labels (exact) that commit whatever a dialog or store page is asking: "OK", App Store's "Get".
+CONFIRM_LABELS = {"ok", "yes", "continue", "agree", "i agree", "proceed", "get", "allow once", "always allow"}
+# Opening one of these files may install or run something.
+INSTALLER_RE = re.compile(r"\.(?:pkg|mpkg|dmg|app|command|tool|sh|workflow|terminal|scpt|applescript|jar|exe|iso)"
+                          r"(?:\s|$|\b)", re.I)
 # Per app: labels that look risky but aren't there (Calculator's backspace is "Delete").
 SAFE_IN_APP = {
     "calculator": {"*"},                          # nothing in Calculator sends, buys or deletes data
@@ -131,42 +141,92 @@ SAFE_IN_APP = {
 MESSAGING_APPS = ("messages", "mail", "slack", "discord", "microsoft teams", "teams", "whatsapp", "telegram",
                   "signal", "messenger", "outlook", "zoom", "facetime", "skype", "wechat", "spark", "airmail")
 TEXT_EDITING_APPS = ("textedit", "notes", "pages", "microsoft word", "stickies")
+BROWSERS = ("safari", "safari technology preview", "google chrome", "chrome", "chromium", "firefox",
+            "brave browser", "microsoft edge", "arc", "opera", "vivaldi", "orion")
+TYPABLE_FOCUS = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXDateField"}
 # Key presses that send, submit, delete or overwrite in most apps.
 RISKY_COMBOS = {"cmd+return", "ctrl+return", "shift+cmd+return", "cmd+delete", "shift+cmd+delete",
                 "alt+cmd+delete", "cmd+backspace", "cmd+s", "shift+cmd+s", "cmd+d", "shift+cmd+d"}
+# Per app: keys that are risky there (Finder: Return renames, cmd+o / cmd+down open, which may run an installer).
+RISKY_COMBOS_IN_APP = {
+    "finder": {"return", "enter", "cmd+o", "cmd+down", "cmd+x", "cmd+v"},
+    "*browser*": {"cmd+w", "shift+cmd+w", "cmd+q", "alt+cmd+w"},    # never close his tabs or windows
+}
+# Keys that do nothing harmful wherever focus is.
+NAV_KEYS = {"up", "down", "left", "right", "pageup", "pagedown", "home", "end", "tab", "shift+tab", "escape",
+            "space", "shift+space"}
+
+
+def is_browser(app_name: str) -> bool:
+    return (app_name or "").lower() in BROWSERS
+
+
+def is_address_bar(label: str) -> bool:
+    t = (label or "").lower()
+    return "address" in t or "web_browser_address" in t or t in ("url", "location", "smart search field")
 
 
 def needs_yes(app_name: str, *, label: str = "", role: str = "", keys: str = "",
-              focused_role: str = "", known_label: bool = True) -> str:
+              focused_role: str = "", known_label: bool = True, focused_label: str = "") -> str:
     """
     Should BLINK get a spoken "yes" before this action? Returns the reason ("" = go ahead).
-    Considers the app as well as the label, and asks whenever it can't tell.
+    Considers the app as well as the label, and asks whenever it can't tell, including in apps it has
+    never seen (SCREEN_CONTROL_APPS=*).
     """
     app = (app_name or "").lower()
     safe = SAFE_IN_APP.get(app)
+    all_safe = bool(safe and "*" in safe)
+    browser = is_browser(app)
     if keys:
         combo = keys.lower().replace(" ", "")
-        if combo in RISKY_COMBOS and not (safe and "*" in safe):
+        if all_safe:
+            return ""
+        if combo in RISKY_COMBOS:
             return f"pressing {keys} may send, delete or overwrite something"
+        in_app = RISKY_COMBOS_IN_APP.get(app, set()) | (RISKY_COMBOS_IN_APP["*browser*"] if browser else set())
+        if combo in in_app:
+            if browser:
+                return f"pressing {keys} would close a tab or window in {app_name}"
+            return f"pressing {keys} in {app_name} may rename, move or open something"
         if combo in ("return", "enter"):
-            if safe and "*" in safe:
-                return ""
             if _has_word(app, MESSAGING_APPS):
                 return f"pressing Return in {app_name} may send a message"
+            if browser:
+                if is_address_bar(focused_label):
+                    return ""
+                if focused_role == "AXSearchField" or "search" in (focused_label or "").lower():
+                    return ""
+                return f"pressing Return here may submit a form on this page"
             if focused_role in ("AXTextArea",) and _has_word(app, TEXT_EDITING_APPS):
                 return ""
-            if focused_role in ("AXTextField", "AXSearchField", "AXComboBox", ""):
-                if focused_role == "AXSearchField":
-                    return ""
+            if focused_role == "AXSearchField" or (focused_role and "search" in (focused_label or "").lower()):
+                return ""
+            if focused_role in ("AXTextField", "AXComboBox", ""):
                 return f"pressing Return here may submit a form in {app_name}" if app not in SAFE_IN_APP else ""
+            return ""
+        mods = set(combo.split("+")[:-1])
+        if browser and focused_role not in TYPABLE_FOCUS and not (mods & {"cmd", "ctrl", "alt"}) \
+                and combo not in NAV_KEYS:
+            # Gmail and friends: a bare "e" or "#" with no text field focused archives or deletes.
+            return f"pressing {keys} with no text field focused may trigger a shortcut on this page"
         return ""
     text = (label or "").lower().strip()
     if not text and not known_label:
         # An unlabeled control in an app we don't know: can't tell what it does.
         return "" if app in SAFE_IN_APP or role not in ("AXButton", "AXMenuItem") else \
             f"I can't tell what that unlabeled button in {app_name} does"
-    if safe and ("*" in safe or text in safe):
+    if all_safe or (safe and text in safe):
         return ""
+    if INSTALLER_RE.search(text):
+        return f"opening '{label}' may install or run something"
+    if browser and ("close" in text.split() or text in ("close tab", "close window")):
+        return f"'{label}' would close a tab or window"
+    if role == "AXLink" and len(text.split()) > 3:
+        return ""                 # article links: "Send in the Clowns" is a title, not a Send button
     if _has_word(text, RISKY_WORDS):
         return f"'{label}' in {app_name} may send, buy, delete or change something"
+    if text in CONFIRM_LABELS and role != "AXLink":
+        return f"'{label}' in {app_name} may confirm something I can't see"
+    if app == "finder" and text in ("open", "open with", "move to", "copy", "paste item", "duplicate"):
+        return f"'{label}' in Finder may open, move or overwrite files"
     return ""

@@ -572,3 +572,102 @@ def test_label_mismatch_is_refused():
     r = c.click(element=2, label="6")
     assert not r.ok and '[2] is now "Subtract", not "6"' in r.text and not s.events
     assert c.click(element=2, label="Subtract").ok
+
+
+# ---------------------------------------------------------------------------- Part A: all apps
+@pytest.mark.parametrize("app,kind", [
+    (AppInfo(1, "Preview", "com.apple.Preview"), "allowed"),
+    (AppInfo(2, "Weather", "com.apple.weather"), "allowed"),
+    (AppInfo(3, "Terminal", "com.apple.Terminal"), "view_only"),          # view-only still wins over *
+    (AppInfo(4, "Visual Studio Code", "com.microsoft.VSCode"), "view_only"),
+    (AppInfo(5, "1Password", "com.1password.1password"), "blocked"),       # blocked still wins over *
+    (AppInfo(6, "System Settings", "com.apple.systempreferences"), "blocked"),
+    (AppInfo(7, "Keychain Access", "com.apple.keychainaccess"), "blocked"),
+    (AppInfo(8, "Robinhood", "com.robinhood"), "blocked"),
+])
+def test_star_means_any_app_but_blocked_and_view_only_come_first(app, kind):
+    assert Policy(["*"]).classify(app).kind == kind
+
+
+def test_star_still_blocks_own_process_and_bank_pages():
+    p = Policy(["*"], own_pids={99})
+    assert p.classify(AppInfo(99, "Python")).kind == "blocked"
+    assert p.classify(AppInfo(1, "Preview"), "Chase statement").kind == "blocked"
+
+
+def test_without_star_unknown_apps_still_need_approval():
+    assert Policy(["Calculator"]).classify(AppInfo(1, "Preview")).kind == "needs_approval"
+
+
+@pytest.mark.parametrize("app,kw,asks", [
+    # Finder
+    ("Finder", dict(label="Move to Trash", role="AXMenuItem"), True),
+    ("Finder", dict(label="Rename", role="AXMenuItem"), True),
+    ("Finder", dict(label="Replace", role="AXButton"), True),
+    ("Finder", dict(label="Install Zoom.pkg", role="AXCell"), True),
+    ("Finder", dict(label="Open", role="AXMenuItem"), True),
+    ("Finder", dict(label="Get Info", role="AXMenuItem"), False),
+    ("Finder", dict(label="Downloads", role="AXRow"), False),        # the folder, not a Download button
+    ("Safari", dict(label="Download", role="AXButton"), True),
+    ("Finder", dict(keys="return", focused_role="AXOutline"), True),   # Return renames
+    ("Finder", dict(keys="cmd+o"), True),
+    ("Finder", dict(keys="cmd+delete"), True),
+    ("Finder", dict(keys="cmd+f"), False),
+    # apps never seen before
+    ("Weather", dict(label="", role="AXButton", known_label=False), True),
+    ("Weather", dict(label="OK", role="AXButton"), True),
+    ("App Store", dict(label="Get", role="AXButton"), True),
+    ("Preview", dict(label="Save", role="AXButton"), True),
+    ("Preview", dict(label="Zoom In", role="AXButton"), False),
+    ("Maps", dict(label="Directions", role="AXButton"), False),
+    ("Reminders", dict(label="Delete", role="AXMenuItem"), True),      # context menu item
+    ("Music", dict(label="Like", role="AXMenuItem"), True),
+    ("Weather", dict(label="Settings", role="AXMenuBarItem"), False),  # opening a menu is harmless
+])
+def test_needs_yes_in_unfamiliar_apps(app, kw, asks):
+    assert bool(needs_yes(app, **kw)) is asks, needs_yes(app, **kw)
+
+
+def gmail_window():
+    return Node("AXWindow", AXTitle="Inbox - Gmail", children=[
+        Node("AXWebArea", actions=(), AXPosition=(0, 80), AXSize=(1200, 800), children=[
+            Node("AXTextField", actions=(), AXTitle="Search mail", AXPosition=(200, 100), AXSize=(500, 30)),
+            btn("Archive", 200, 160)])])
+
+
+def test_type_text_refuses_without_a_real_text_field_focused():
+    # Gmail on the web: focus is on the page, so "e" would archive and "#" would delete.
+    s = FakeSystem(gmail_window(), AppInfo(5, "Safari", "com.apple.Safari"))
+    s.focused = s.win.kids[0]                   # the web area itself
+    c = controller(s, allowed=("*",))
+    c.read()
+    r = c.type_text("e#")
+    assert not r.ok and "no text field has focus" in r.text
+    assert not [e for e in s.events if e[0] in ("type", "key")]
+
+
+def test_type_text_refuses_a_button_given_as_the_target():
+    s = FakeSystem(gmail_window(), AppInfo(5, "Safari", "com.apple.Safari"))
+    c = controller(s, allowed=("*",))
+    c.read()
+    archive = next(e for e in c.snapshot.elements if e.label == "Archive")
+    r = c.type_text("hello", element=archive.index)
+    assert not r.ok and "not a text field" in r.text and not s.events
+
+
+def test_type_text_works_in_a_real_field_in_any_app():
+    s = FakeSystem(gmail_window(), AppInfo(5, "Safari", "com.apple.Safari"))
+    c = controller(s, allowed=("*",))
+    c.read()
+    field_ = next(e for e in c.snapshot.elements if e.label == "Search mail")
+    assert c.type_text("lakeland", element=field_.index).ok
+    assert ("type", "lakeland", 5) in s.events
+
+
+def test_open_context_menu_is_listed():
+    menu = Node("AXMenu", actions=(), children=[Node("AXMenuItem", AXTitle="Move to Trash", AXPosition=(300, 300),
+                                                     AXSize=(150, 20))])
+    s = FakeSystem(Node("AXWindow", AXTitle="Downloads", children=[btn("Back", 10, 10)]), AppInfo(3, "Finder"))
+    s.open_menus = lambda app: [menu]
+    labels = [e.label for e in mac.read_window(s).elements]
+    assert "Move to Trash" in labels and "Back" in labels
