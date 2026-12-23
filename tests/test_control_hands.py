@@ -128,6 +128,18 @@ class FakeSystem(FakeBackend):
         self.point_app = app
         self.shot_size = (1600, 900)
         self.on_press = None
+        self.dialog = ""
+        self.front = True               # the checked app has keyboard focus
+        self.before_type = None          # hook: runs just before each burst of typing
+
+    def is_frontmost(self, a):
+        return self.front and self.app is not None and a.pid == self.app.pid
+
+    def system_dialog(self):
+        return self.dialog
+
+    def same_element(self, a, b):
+        return a is not None and a is b
 
     def displays(self):
         return [MAIN, RETINA, PORTRAIT]
@@ -174,11 +186,13 @@ class FakeSystem(FakeBackend):
     def scroll(self, dy, dx=0):
         self.events.append(("scroll", dy, dx))
 
-    def key(self, combo):
-        self.events.append(("key", str(combo)))
+    def key(self, combo, pid=None):
+        self.events.append(("key", str(combo), pid))
 
-    def type_unicode(self, text):
-        self.events.append(("type", text))
+    def type_unicode(self, text, pid=None):
+        self.events.append(("type", text, pid))
+        if self.before_type:
+            self.before_type(self)
 
     def open_app(self, name):
         self.events.append(("open", name))
@@ -320,7 +334,7 @@ def test_typing_logs_length_only_and_types_into_focused_field():
     c.read()
     email = next(e for e in c.snapshot.elements if e.label == "Email")
     r = c.type_text("chad@example.com", element=email.index)
-    assert r.ok and ("type", "chad@example.com") in s.events and "16 characters" in r.text
+    assert r.ok and ("type", "chad@example.com", 7) in s.events and "16 characters" in r.text   # sent to TextEdit's pid
     name, args, _ = c.logged[-1]
     assert name == "type_text" and args["text_len"] == 16 and "text" not in args
 
@@ -341,10 +355,10 @@ def test_blinks_own_escape_does_not_stop_but_chads_does():
     pressed_during = []
     orig_key = s.key
 
-    def key(combo):
+    def key(combo, pid=None):
         c.stop.escape_pressed()          # the orb reports BLINK's own Esc
         pressed_during.append(list(watch))
-        orig_key(combo)
+        orig_key(combo, pid)
     s.key = key
     assert c.press_keys("escape").ok and not c.stop.stopped
     assert pressed_during[0][-1] is False and watch[-1] is True     # shortcut paused around it, then back
@@ -432,3 +446,105 @@ def test_demo_reads_the_answer_right_after_equals():
     lines = []
     assert mac.demo(s, out=lines.append, pause=0.3, sleep=time.sleep) == 0
     assert lines[-1] == "Calculator shows: 4"
+
+
+
+# ---------------------------------------------------------------------------- keyboard focus (gap closed before Phase 3)
+def calc_with_field():
+    field = Node("AXTextField", actions=(), AXTitle="Note", AXPosition=(100, 100), AXSize=(200, 22))
+    other = Node("AXTextField", actions=(), AXTitle="Other", AXPosition=(100, 140), AXSize=(200, 22))
+    return Node("AXWindow", AXTitle="Calculator", children=[field, other, btn("2", 10, 300)]), field, other
+
+
+def test_system_dialog_over_calculator_blocks_typing_keys_and_clicks():
+    win, field, _ = calc_with_field()
+    s = FakeSystem(win)
+    c = controller(s)
+    c.read()
+    s.focused = field
+    s.dialog = "SecurityAgent"                 # a password prompt pops up over Calculator
+    for r in (c.type_text("2+2"), c.press_keys("return"), c.click(element=3)):
+        assert not r.ok and "system dialog from SecurityAgent" in r.text
+    assert not [e for e in s.events if e[0] in ("type", "key", "click", "press")]
+
+
+def test_dialog_appearing_between_the_check_and_the_typing():
+    win, field, _ = calc_with_field()
+    s = FakeSystem(win)
+    c = controller(s)
+    c.read()
+    orig_focus = s.focus
+
+    def focus_then_dialog(el):                 # the dialog appears after the checks began, before any key
+        ok = orig_focus(el)
+        s.dialog = "UserNotificationCenter"
+        return ok
+    s.focus = focus_then_dialog
+    r = c.type_text("hello", element=1)
+    assert not r.ok and "system dialog" in r.text
+    assert not [e for e in s.events if e[0] == "type"]
+
+
+def test_focus_moving_to_another_field_between_check_and_typing():
+    win, field, other = calc_with_field()
+    s = FakeSystem(win)
+    c = controller(s)
+    c.read()
+    orig_focus = s.focus
+
+    def focus_lands_elsewhere(el):             # we focus "Note", but focus ends up in "Other"
+        orig_focus(el)
+        s.focused = other
+        return True
+    s.focus = focus_lands_elsewhere
+    r = c.type_text("hello", element=1)
+    assert not r.ok and "couldn't confirm [1] has focus" in r.text
+    assert not [e for e in s.events if e[0] == "type"]
+
+
+def test_focus_moving_mid_typing_stops_the_rest():
+    win, field, other = calc_with_field()
+    s = FakeSystem(win)
+    c = controller(s)
+    c.read()
+    s.focused = field
+    s.before_type = lambda sys_: setattr(sys_, "focused", other)     # focus jumps after the first burst
+    r = c.type_text("a" * 40)
+    typed = "".join(e[1] for e in s.events if e[0] == "type")
+    assert not r.ok and "focused field changed" in r.text and "Typed 16 of 40" in r.text
+    assert typed == "a" * 16
+
+
+def test_another_app_taking_keyboard_focus_is_refused():
+    win, field, _ = calc_with_field()
+    s = FakeSystem(win)
+    c = controller(s)
+    c.read()
+    s.focused = field
+    s.front = False                            # top window is Calculator, but keys would go elsewhere
+    for r in (c.type_text("hi"), c.press_keys("cmd+a")):
+        assert not r.ok and "can't confirm which app has keyboard focus" in r.text
+    s.front = True
+    s.before_type = lambda sys_: setattr(sys_, "app", AppInfo(99, "Messages", "com.apple.MobileSMS"))
+    r = c.type_text("x" * 20)
+    assert not r.ok and [e for e in s.events if e[0] == "type"][0][1] == "x" * 16
+
+
+def test_keys_go_to_the_checked_apps_pid():
+    win, field, _ = calc_with_field()
+    s = FakeSystem(win)
+    c = controller(s)
+    c.read()
+    s.focused = field
+    assert c.press_keys("cmd+a, delete").ok
+    assert [e for e in s.events if e[0] == "key"] == [("key", "cmd+a", 42), ("key", "delete", 42)]
+    assert c.type_text("4").ok and ("type", "4", 42) in s.events
+
+
+def test_open_app_windows_are_not_system_dialogs():
+    # An open System Settings / Keychain window elsewhere must not block work in TextEdit
+    # (those apps are blocked by the policy when in front, not treated as dialogs).
+    for owner in ("system settings", "keychain access", "passwords"):
+        assert owner not in mac.SYSTEM_DIALOG_OWNERS
+    for owner in ("securityagent", "usernotificationcenter", "coreservicesuiagent", "loginwindow"):
+        assert owner in mac.SYSTEM_DIALOG_OWNERS

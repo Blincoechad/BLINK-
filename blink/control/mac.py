@@ -504,9 +504,10 @@ OUR_EVENT_TAG = 0x424C4E4B   # "BLNK": stamped on every event BLINK posts (event
 SYSTEM_DIALOG_OWNERS = {
     "securityagent", "usernotificationcenter", "coreservicesuiagent", "coreautha", "universalaccessauthwarn",
     "tccd", "authenticationservicesagent", "localauthenticationremoteservice", "screensaverengine",
-    "corelocationagent", "bluetoothuiserver", "nbagent", "softwareupdatenotificationmanager", "installer",
-    "keychain access", "system settings", "loginwindow", "screen time", "passwords",
+    "corelocationagent", "bluetoothuiserver", "nbagent", "softwareupdatenotificationmanager", "loginwindow",
 }
+# (Apps such as System Settings, Keychain Access or Passwords aren't dialogs: an open window of theirs
+# doesn't stop work elsewhere. They're blocked by safety.Policy whenever they are the app in front.)
 
 
 class MacSystem(MacBackend):
@@ -1036,19 +1037,6 @@ class MacController:
         now = self.sys.focused_app()
         if now is None or now.pid != app.pid or self.sys.is_frontmost(app) is not True:
             return ActionResult(False, "Refused: keyboard focus moved away from the app I checked.")
-        return None
-
-    def _secure_focus(self) -> ActionResult | None:
-        """Refuse to type when a password field has focus, or when we can't tell what has focus."""
-        if self.sys.secure_input_on():
-            return ActionResult(False, "Refused: a password field is active (macOS Secure Input is on).")
-        app = self.sys.focused_app()
-        el = self.sys.focused_element(app) if app else None
-        if el is None:
-            return ActionResult(False, "Refused: I can't tell which field has focus, so I won't type.")
-        a = self.sys.attrs(el, ["AXRole", "AXSubrole"])
-        if str(a.get("AXSubrole") or "") in SECURE_SUBROLES:
-            return ActionResult(False, "Refused: that's a password field. I never type into those.")
         return None
 
     def _after(self, name: str, args: dict, text: str) -> ActionResult:
