@@ -15,6 +15,14 @@ onnxruntime==1.23.2          # last release with Intel-Mac wheels (Python 3.11-3
 piper-tts>=1.2              # free local neural voice
 pynput>=1.7                 # global push-to-talk hotkey (terminal mode)
 
+# ---- Screen control (blink/control) ----
+# Accessibility + Quartz from Python. Already installed via pynput; pinned so an upgrade can't break
+# the Intel-Mac build (13.1 ships x86_64 / universal2 wheels for Python 3.12).
+pyobjc-core==13.1
+pyobjc-framework-ApplicationServices==13.1
+pyobjc-framework-Cocoa==13.1
+pyobjc-framework-Quartz==13.1
+
 # ---- Memory (Phase 5) ----
 chromadb>=0.5
 bcrypt>=4.0,<5               # chromadb dependency; 5.x has no Intel-Mac wheel
