@@ -55,6 +55,14 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {"seconds": {"type": "number"}}, "required": ["seconds"]}},
     {"name": "open_app", "description": "Open an app by name and bring it to the front.",
      "inputSchema": {"type": "object", "properties": {"app": {"type": "string"}}, "required": ["app"]}},
+    {"name": "open_url", "description": "Open a web address in a NEW tab of the browser in front (or the one named: "
+     "Safari, Google Chrome). Fastest way to reach a site or a search: e.g. "
+     "https://en.wikipedia.org/w/index.php?search=Lakeland%2C+Florida. Banking, payment and password sites are refused.",
+     "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "browser": {"type": "string"}},
+                     "required": ["url"]}},
+    {"name": "read_text", "description": "Read the words visible in the front window (the web page, in a browser), "
+     "in reading order. Use it to read back what a page says; scroll and call again for more.",
+     "inputSchema": {"type": "object", "properties": {}}},
     {"name": "screenshot", "description": "Screenshot one display (default: the one with the front window). Use "
      "when the element listing is thin or unclear.",
      "inputSchema": {"type": "object", "properties": {"display": _DISPLAY}}},

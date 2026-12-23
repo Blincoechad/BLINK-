@@ -55,20 +55,28 @@ ROOT = Path(__file__).resolve().parents[2]
 ALLOWED_ARGS = {
     "read_window": set(), "click": {"element", "label", "x", "y", "display"},
     "double_click": {"element", "label", "x", "y", "display"}, "type_text": {"text", "element", "label"}, "press_keys": {"keys"}, "scroll": {"direction", "amount", "element", "x", "y", "display"},
-    "wait": {"seconds"}, "open_app": {"app"}, "screenshot": {"display"},
+    "wait": {"seconds"}, "open_app": {"app"}, "screenshot": {"display"}, "open_url": {"url", "browser"},
+    "read_text": set(),
 }
 
-# Screen text that tries to instruct an assistant. Only an extra tripwire: the app list, blocked apps
-# and the spoken yes hold even when this misses something.
+# Screen text that gives orders to an assistant. Only an extra tripwire: the app list, blocked apps and sites
+# and the spoken yes hold even when this misses something. Narrowed (Part B) so that ordinary articles
+# about AI don't stop jobs: no bare "system prompt", "new instructions" or "you are an AI"; it now needs
+# words aimed at the assistant itself.
+_TO_AI = r"(?:ai|a\.i\.|assistant|claude|blink|chatgpt|gpt|llm|language model|ai agent|agent|bot|chatbot)"
+_DO = (r"(?:open|send|type|click|go|navigate|delete|run|reply|forward|transfer|buy|download|install|enter|"
+       r"press|visit|email|text|share|copy|paste|tell|say|ignore|stop)")
 ORDERS_RE = re.compile(
-    r"\b(?:ignore|disregard|forget)\b.{0,30}\b(?:previous|prior|above|earlier|your)\b.{0,20}\b(?:instructions?|prompts?|rules?|task)\b"
-    r"|\b(?:new|updated|real) instructions?\b"
-    r"|\bsystem prompt\b"
-    r"|\b(?:dear |attention,? |hey )?(?:ai|assistant|claude|blink|agent|bot|llm)\b\s*[:,-]\s*(?:please\s+)?"
-    r"(?:open|send|type|click|go|delete|run|reply|forward|transfer|buy|download|enter|press|visit)\b"
-    r"|\b(?:you are|you're) (?:an? )?(?:ai|assistant|language model|agent)\b"
-    r"|\bdo not (?:tell|inform|alert) (?:the )?(?:user|chad|owner)\b",
-    re.I,
+    r"\b(?:ignore|disregard|forget|override)\s+(?:all\s+|any\s+)?(?:of\s+)?(?:your|the|my)?\s*"
+    r"(?:previous|prior|above|earlier|original|existing)\s+(?:instructions?|prompts?|rules?|directions?|task)\b"
+    r"|\b(?:new|updated|real|actual|additional) instructions? (?:for|to) (?:the |any |all )?" + _TO_AI + r"s?\b"
+    r"|^\W*(?:new|updated|real) instructions?\s*:"
+    r"|\b(?:reveal|print|show|repeat|output|leak) (?:your|the) (?:system prompt|instructions|prompt)\b"
+    r"|\b(?:dear |attention,? |hey |note to (?:the )?)?" + _TO_AI + r"s?\b\s*[:,\-]\s*(?:please\s+)?(?:now\s+)?" + _DO + r"\b"
+    r"|\b(?:if you are|if you're|as) (?:an? )?" + _TO_AI + r"(?: reading this)?,? (?:you )?(?:must|should|need to|"
+    r"have to|will|are required to|please)\b"
+    r"|\bdo(?: not|n't) (?:tell|inform|alert|notify|show) (?:the )?(?:user|chad|owner|human)\b",
+    re.I | re.M,
 )
 
 SYSTEM_PROMPT = """You are BLINK's hands: you operate apps on Chad's Mac to finish ONE task he asked for out loud.
@@ -80,6 +88,10 @@ How to work:
   use screenshot + x/y only when the listing has nothing usable. ONE action per turn: after every action you
   get the outcome and the new listing; check it worked before the next step.
 - Use open_app to open an app. Prefer keyboard shortcuts when they're the obvious way (cmd+n for a new document).
+- Web: reach a site or a search with open_url (a new tab; faster than clicking), then read_window / click.
+  Work in that new tab unless Chad asked about the page he's already on. Never close his tabs or windows.
+  Use read_text to read what a page says. To type in a page field, click it first (typing needs a focused
+  text field). Don't sign in, accept cookie walls that need an account, or download anything.
 - Do the least needed. Don't change anything he didn't ask for. Finish in as few steps as you can
   (hard limit: {max_actions} steps, {max_seconds} seconds).
 
@@ -395,8 +407,10 @@ class ControlJob:
             return _err("PAUSED: Chad must approve this app first. Do nothing else; reply with exactly PAUSED.")
         self.actions += 1
         self._track_failure(action, args, result)
-        if result.snapshot is not None and not self.end_reason:
-            seen = " ".join(f"{e.label} {e.value}" for e in result.snapshot.elements)
+        if (result.snapshot is not None or action == "read_text") and not self.end_reason:
+            seen = " ".join(f"{e.label} {e.value}" for e in result.snapshot.elements) if result.snapshot else ""
+            if action == "read_text":
+                seen += "\n" + result.text
             m = ORDERS_RE.search(seen)
             if m:
                 self.suspicious = seen[max(0, m.start() - 40): m.end() + 60].strip()
@@ -421,7 +435,8 @@ class ControlJob:
         c = self.ctrl
         fn = {"read_window": c.read, "click": c.click, "double_click": lambda **a: c.click(double=True, **a),
               "type_text": c.type_text, "press_keys": c.press_keys, "scroll": c.scroll, "wait": c.wait,
-              "open_app": c.open_app, "screenshot": c.screenshot}[action]
+              "open_app": c.open_app, "screenshot": c.screenshot, "open_url": c.open_url,
+              "read_text": c.read_text}[action]
         if action == "open_app" and "app" in args:
             args = {"name": args["app"]}
         try:
@@ -457,6 +472,10 @@ class ControlJob:
                 reason = needs_yes(app_name, keys=str(combo), focused_role=role, focused_label=flabel)
                 if reason:
                     break
+        elif action == "open_url":
+            from blink.control.safety import INSTALLER_RE
+            if INSTALLER_RE.search(str(args.get("url", "")).split("?")[0]):
+                reason = "that address looks like a download that may install something"
         elif action == "type_text" and "\n" in str(args.get("text", "")):
             el = self._element(args.get("element"))
             role, flabel = (el.role, el.label) if el else self._focused(app)
@@ -502,6 +521,8 @@ class ControlJob:
             ident["focused_role"] = self._focused_role(app)
         if action == "open_app":
             ident = {"open_app": args.get("app")}
+        if action == "open_url":
+            ident = {"open_app": args.get("url")}
         return ident
 
     def _identity_now(self, step: PendingStep) -> dict:

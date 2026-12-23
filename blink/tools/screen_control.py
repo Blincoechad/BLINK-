@@ -10,11 +10,14 @@ from blink.config import settings
 from blink.tools.registry import tool
 
 DESCRIPTION = (
-    "Operate an app on Chad's Mac screen: look, click, type, scroll and check, until a small task is done "
-    "(e.g. 'switch Calendar to week view', 'type this sentence into a new TextEdit document'). "
-    "Slow (several seconds) and only for jobs no other tool covers: use open_app, move_window, run_shortcut, "
-    "find_and_open and the other direct tools first. Pass his request as the goal, in his words. "
-    "Sends, deletes, purchases and new apps pause for his spoken yes."
+    "Operate apps on Chad's Mac screen: look, click, type, scroll, read and check, until a small task is done. "
+    "Use it whenever he asks you to do something ON the screen, even without naming an app: 'click the first "
+    "result', 'scroll down', 'open the second link', 'type this into the box', 'switch Calendar to week view', "
+    "'search Wikipedia in Chrome for X and read me the first line'. Pass his request as the goal, in his words, "
+    "plus the app or site if he named one. It works in Safari and Chrome (it opens sites in a new tab itself) and "
+    "most apps. Slow (several seconds): when a direct tool does the whole job (open_app, move_window, "
+    "run_shortcut, find_and_open, or open_url when he ONLY wants a site opened), use that instead. "
+    "Sends, deletes, purchases, downloads and installs pause for his spoken yes."
 )
 
 

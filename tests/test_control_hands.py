@@ -189,6 +189,10 @@ class FakeSystem(FakeBackend):
     def key(self, combo, pid=None):
         self.events.append(("key", str(combo), pid))
 
+    def open_url(self, url, browser):
+        self.events.append(("open_url", url, browser))
+        return True
+
     def type_unicode(self, text, pid=None):
         self.events.append(("type", text, pid))
         if self.before_type:
@@ -630,7 +634,8 @@ def test_needs_yes_in_unfamiliar_apps(app, kw, asks):
 
 def gmail_window():
     return Node("AXWindow", AXTitle="Inbox - Gmail", children=[
-        Node("AXWebArea", actions=(), AXPosition=(0, 80), AXSize=(1200, 800), children=[
+        Node("AXWebArea", actions=(), AXURL="https://mail.google.com/mail/u/0/#inbox", AXPosition=(0, 80),
+             AXSize=(1200, 800), children=[
             Node("AXTextField", actions=(), AXTitle="Search mail", AXPosition=(200, 100), AXSize=(500, 30)),
             btn("Archive", 200, 160)])])
 

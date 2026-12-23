@@ -47,6 +47,66 @@ BLOCKED_SITE_WORDS = (
     "binance", "kraken", "crypto.com", "sofi.com", "chime.com", "brokerage", "credit union", "sign in to your account",
     "1password", "bitwarden", "lastpass", "passwords.google",
 )
+# Sites blocked by their real domain (and every subdomain): banking, cards, payments, trading, crypto,
+# password managers, account settings. Matched against the page's address, never its title or text.
+BLOCKED_DOMAINS = (
+    "chase.com", "wellsfargo.com", "bankofamerica.com", "bofa.com", "capitalone.com", "citi.com", "citibank.com",
+    "usbank.com", "pnc.com", "ally.com", "discover.com", "americanexpress.com", "amex.com", "truist.com",
+    "tdbank.com", "navyfederal.org", "usaa.com", "synchrony.com", "mysynchrony.com", "barclays.com",
+    "barclays.co.uk", "barclaycardus.com", "hsbc.com", "santander.com", "santanderbank.com", "regions.com",
+    "53.com", "huntington.com", "key.com", "mtb.com", "suncoast.org", "suncoastcreditunion.com", "sofi.com",
+    "chime.com", "varo.com", "marcus.com", "goldman.com", "citizensbankonline.com", "becu.org", "penfed.org",
+    "paypal.com", "paypal.me", "venmo.com", "cash.app", "cash.me", "squareup.com", "zellepay.com", "wise.com",
+    "remitly.com", "westernunion.com", "moneygram.com", "pay.google.com", "wallet.google.com",
+    "checkout.stripe.com", "billing.stripe.com", "dashboard.stripe.com", "klarna.com", "affirm.com",
+    "afterpay.com",
+    "robinhood.com", "webull.com", "schwab.com", "fidelity.com", "vanguard.com", "etrade.com", "tdameritrade.com",
+    "interactivebrokers.com", "ibkr.com", "merrilledge.com", "tastytrade.com", "public.com", "stash.com",
+    "acorns.com", "betterment.com", "wealthfront.com", "coinbase.com", "binance.com", "binance.us", "kraken.com",
+    "crypto.com", "gemini.com", "blockchain.com", "metamask.io", "etoro.com",
+    "1password.com", "bitwarden.com", "lastpass.com", "dashlane.com", "keepersecurity.com", "nordpass.com",
+    "proton.me/pass", "passwords.google.com", "myaccount.google.com", "accounts.google.com",
+    "appleid.apple.com", "account.apple.com", "account.microsoft.com", "login.live.com",
+)
+# Host labels that mean a bank or credit union whatever the brand ("onlinebanking.mybank.example").
+BLOCKED_HOST_PARTS = ("bank", "banking", "creditunion")
+BAD_SCHEMES = ("javascript", "data", "file", "vbscript")
+
+
+def url_host(url: str) -> str:
+    from urllib.parse import urlsplit
+    u = (url or "").strip()
+    if "://" not in u and not u.lower().startswith(BAD_SCHEMES):
+        u = "https://" + u
+    try:
+        return (urlsplit(u).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return ""
+
+
+def bad_scheme(url: str) -> str:
+    """javascript:, data:, file: (and vbscript:) addresses are refused. Returns the scheme, or ""."""
+    head = (url or "").strip().lower().split(":", 1)[0]
+    return head if ":" in (url or "") and head in BAD_SCHEMES else ""
+
+
+def blocked_site(url: str) -> str:
+    """Why this address is off limits ("" = it isn't). Real domain and subdomains only."""
+    host = url_host(url)
+    if not host:
+        return ""
+    path = (url or "").lower()
+    for d in BLOCKED_DOMAINS:
+        dom, _, sub = d.partition("/")
+        if host == dom or host.endswith("." + dom):
+            if not sub or f"{dom}/{sub}" in path:
+                return f"{host} is a banking, payments, trading or passwords site, which is off limits"
+    labels = host.split(".")
+    if any(part in BLOCKED_HOST_PARTS or part.endswith(("bank", "banking", "creditunion")) for part in labels[:-1]):
+        return f"{host} looks like a bank, which is off limits"
+    return ""
+
+
 VIEW_ONLY_BUNDLES = {
     "com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "com.mitchellh.ghostty",
     "org.alacritty", "net.kovidgoyal.kitty", "com.microsoft.VSCode", "com.todesktop.230313mzl4w4u92",
@@ -86,9 +146,16 @@ class Policy:
         if (app.pid in self.own_pids or bundle in BLOCKED_BUNDLES or _has_word(name, BLOCKED_APP_WORDS)
                 or _has_word(name, BANK_BRANDS)):
             return Verdict(BLOCKED, f"{app.name} is off limits")
-        place = f"{window_title} {url}".lower()
-        if place.strip() and (_has_word(place, BLOCKED_SITE_WORDS) or _has_word(place, BANK_BRANDS)):
-            return Verdict(BLOCKED, "that page looks like banking, payments or passwords, which are off limits")
+        if is_browser(app.name) and url:
+            # A browser with a readable address: judge the site by its real domain only, so an article
+            # that mentions a bank is fine and a look-alike title can't get a blocked site through.
+            why = blocked_site(url)
+            if why:
+                return Verdict(BLOCKED, why)
+        else:
+            place = f"{window_title} {url}".lower()
+            if place.strip() and (_has_word(place, BLOCKED_SITE_WORDS) or _has_word(place, BANK_BRANDS)):
+                return Verdict(BLOCKED, "that page looks like banking, payments or passwords, which are off limits")
         if bundle in VIEW_ONLY_BUNDLES or _has_word(name, VIEW_ONLY_WORDS):
             return Verdict(VIEW_ONLY, f"{app.name} is view-only: I can look but not click or type")
         if self._listed(app):

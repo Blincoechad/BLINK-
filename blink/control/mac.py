@@ -117,6 +117,7 @@ class AppInfo:
 class WindowSnapshot:
     app: AppInfo | None
     window_title: str = ""
+    url: str = ""                  # a browser page's real address (AXURL), when there is one
     elements: list[Element] = field(default_factory=list)
     truncated: str = ""            # why the walk stopped early, if it did
     error: str = ""
@@ -128,6 +129,8 @@ class WindowSnapshot:
         head = f"App: {self.app.name if self.app else '?'}"
         if self.window_title:
             head += f" | Window: {_quote(self.window_title)}"
+        if self.url:
+            head += f" | Page: {self.url[:200]}"
         lines = [head] + [e.line() for e in self.elements]
         if not self.elements:
             lines.append("(no readable elements: this app exposes little to accessibility; a screenshot may help)")
@@ -162,7 +165,12 @@ def read_window(backend: Backend, app: AppInfo | None = None, limits: Limits | N
     win = backend.window(app)
     if win is None:
         return WindowSnapshot(app, error=f"{app.name} has no open window")
-    snap = WindowSnapshot(app, window_title=_text(backend.attrs(win, ["AXTitle"]).get("AXTitle"), lim.max_text))
+    wa = backend.attrs(win, ["AXTitle", "AXPosition", "AXSize"])
+    snap = WindowSnapshot(app, window_title=_text(wa.get("AXTitle"), lim.max_text))
+    view = _rect(wa)                  # only what's inside the window is visible; scrolled-away parts are skipped
+    found: list[Element] = []
+    budget = lim.max_elements * 6     # look past the cap so controls can be listed before plain text
+    controls = 0
 
     # Breadth-first, so shallow controls (toolbar, tabs, main buttons) are listed before a long sidebar
     # list can use up the budget. The final list is sorted top-to-bottom, left-to-right.
@@ -175,7 +183,7 @@ def read_window(backend: Backend, app: AppInfo | None = None, limits: Limits | N
         if clock() - started > lim.max_seconds:
             snap.truncated = f"took over {lim.max_seconds:.1f} s"
             break
-        if len(snap.elements) >= lim.max_elements:
+        if controls >= lim.max_elements or len(found) >= budget:
             snap.truncated = f"over {lim.max_elements} elements"
             break
         if visited >= lim.max_visited:
@@ -187,6 +195,10 @@ def read_window(backend: Backend, app: AppInfo | None = None, limits: Limits | N
         role = str(a.get("AXRole") or "")
         subrole = str(a.get("AXSubrole") or "")
         secure = subrole in SECURE_SUBROLES
+        if el is not win and view and not _overlaps(_rect(a), view):
+            continue                            # off screen (scrolled away): skip it and everything inside
+        if role == "AXWebArea" and not snap.url:
+            snap.url = _text(backend.attrs(el, ["AXURL"]).get("AXURL"), 2000)
         label = _label(a, lim.max_text)
         if el is not win and _listable(role, label, a):
             value = "" if secure else _text(a.get("AXValue"), lim.max_text)
@@ -194,8 +206,9 @@ def read_window(backend: Backend, app: AppInfo | None = None, limits: Limits | N
                 label = ""                      # "calendarlist-title-field:iCloud" says less than the value
             if role in TEXT_ROLES and not label:
                 label, value = value, ""
-            snap.elements.append(Element(
-                index=len(snap.elements) + 1, role=role, subrole=subrole, label=label, value=value,
+            controls += role in ACTIONABLE_ROLES
+            found.append(Element(
+                index=len(found) + 1, role=role, subrole=subrole, label=label, value=value,
                 position=_pair(a.get("AXPosition")), size=_pair(a.get("AXSize")),
                 actions=backend.actions(el) if role in ACTIONABLE_ROLES else [],
                 enabled=a.get("AXEnabled") is not False, focused=bool(a.get("AXFocused")),
@@ -205,12 +218,103 @@ def read_window(backend: Backend, app: AppInfo | None = None, limits: Limits | N
                 queue.append((kid, depth + 1))
         elif backend.children(el):
             snap.truncated = snap.truncated or f"deeper than {lim.max_depth} levels"
+    if len(found) > lim.max_elements:
+        # Controls first (what can be pressed or typed in), then text, in the order they were found.
+        found.sort(key=lambda e: 0 if e.role in ACTIONABLE_ROLES else 1)
+        cut = len(found) - lim.max_elements
+        found = found[: lim.max_elements]
+        snap.truncated = (f"over {lim.max_elements} elements: {cut}+ more not shown, buttons, links and fields "
+                          "first; scroll, or use read_text for the page's words")
+    snap.elements = found
     snap.elements.sort(key=lambda e: (round(e.position[1] / 8) if e.position else 1e9,
                                       e.position[0] if e.position else 0))
     for i, e in enumerate(snap.elements, 1):
         e.index = i
     snap.seconds = round(clock() - started, 3)
     return snap
+
+
+def _rect(a: dict) -> tuple[float, float, float, float] | None:
+    pos, size = _pair(a.get("AXPosition")), _pair(a.get("AXSize"))
+    if not pos or not size or size[0] <= 0 or size[1] <= 0:
+        return None
+    return (pos[0], pos[1], pos[0] + size[0], pos[1] + size[1])
+
+
+def _overlaps(r: tuple | None, view: tuple) -> bool:
+    if r is None:
+        return True                       # no frame (many containers): can't tell, so keep it
+    return r[0] < view[2] and r[2] > view[0] and r[1] < view[3] and r[3] > view[1]
+
+
+def read_text(backend: Backend, app: AppInfo | None = None, max_chars: int = 3000, max_visited: int = 6000,
+              max_seconds: float = 3.0, clock=time.monotonic) -> tuple[str, str]:
+    """
+    The words on screen in reading order (depth-first = document order on a web page): the page's
+    content area if there is one, else the window. Only what's visible. Returns (text, note).
+    """
+    app = app or backend.focused_app()
+    win = backend.window(app) if app else None
+    if win is None:
+        return "", "no window"
+    started = clock()
+    view = _rect(backend.attrs(win, ["AXPosition", "AXSize"]))
+    root, stack, seen = win, [win], 0
+    while stack and seen < 400:                    # find the web content area, if any
+        el = stack.pop(0)
+        seen += 1
+        if backend.attrs(el, ["AXRole"]).get("AXRole") == "AXWebArea":
+            root = el
+            break
+        stack.extend(backend.children(el))
+    out: list[str] = []
+    size, visited, note = 0, 0, ""
+    stack = [root]
+    while stack:
+        if size >= max_chars:
+            note = f"cut at {max_chars} characters; scroll down for more"
+            break
+        if visited >= max_visited or clock() - started > max_seconds:
+            note = "the page is large: this is the first part of what's visible"
+            break
+        el = stack.pop()
+        visited += 1
+        a = backend.attrs(el, ["AXRole", "AXSubrole", "AXValue", "AXTitle", "AXPosition", "AXSize"])
+        if view and el is not root and not _overlaps(_rect(a), view):
+            continue
+        role = a.get("AXRole")
+        if a.get("AXSubrole") in SECURE_SUBROLES:
+            continue
+        if role in ("AXStaticText", "AXHeading"):
+            t = _text(a.get("AXValue") or a.get("AXTitle"), 2000)
+            if t:
+                out.append(t)
+                size += len(t) + 1
+        stack.extend(reversed(backend.children(el)))
+    text = " ".join(out)
+    return text[:max_chars], note
+
+
+def page_url(backend: Backend, app: AppInfo, max_nodes: int = 400) -> str:
+    """A browser page's real address: AXURL on its web area, else the address bar's value. "" = unknown."""
+    win = backend.window(app)
+    if win is None:
+        return ""
+    queue, seen, bar = deque([win]), 0, ""
+    while queue and seen < max_nodes:
+        el = queue.popleft()
+        seen += 1
+        a = backend.attrs(el, ["AXRole", "AXURL", "AXIdentifier", "AXDescription", "AXValue"])
+        if a.get("AXRole") == "AXWebArea" and a.get("AXURL"):
+            return str(a["AXURL"])
+        if not bar and a.get("AXRole") in ("AXTextField", "AXComboBox"):
+            ident = f"{a.get('AXIdentifier') or ''} {a.get('AXDescription') or ''}".lower()
+            if "address" in ident or "web_browser_address" in ident:
+                bar = str(a.get("AXValue") or "").strip()
+        queue.extend(backend.children(el))
+    if bar and " " not in bar and "." in bar:
+        return bar if "://" in bar else "https://" + bar
+    return ""
 
 
 def _label_is_identifier(a: dict, label: str) -> bool:
@@ -343,10 +447,26 @@ class MacBackend:
                 return AppInfo(int(ra.processIdentifier()), str(ra.localizedName()), str(ra.bundleIdentifier() or ""))
         return None
 
+    # Chrome, Edge, Brave (and Electron apps) build their accessibility tree only when asked.
+    CHROMIUM_BUNDLES = {"com.google.Chrome", "com.google.Chrome.canary", "com.microsoft.edgemac", "com.brave.Browser",
+                        "com.vivaldi.Vivaldi", "com.operasoftware.Opera", "company.thebrowser.Browser",
+                        "org.chromium.Chromium"}
+
+    def _wake_accessibility(self, app: AppInfo, app_el: Any) -> None:
+        done = self.__dict__.setdefault("_woken", set())
+        if app.pid in done or app.bundle_id not in self.CHROMIUM_BUNDLES:
+            return
+        AX = self.AX
+        done.add(app.pid)
+        if AX.AXUIElementSetAttributeValue(app_el, "AXManualAccessibility", True) != AX.kAXErrorSuccess:
+            AX.AXUIElementSetAttributeValue(app_el, "AXEnhancedUserInterface", True)
+        time.sleep(0.3)                          # it builds the tree asynchronously
+
     def window(self, app: AppInfo) -> Any:
         AX = self.AX
         app_el = AX.AXUIElementCreateApplication(app.pid)
         AX.AXUIElementSetMessagingTimeout(app_el, self.MESSAGING_TIMEOUT)
+        self._wake_accessibility(app, app_el)
         for attr in ("AXFocusedWindow", "AXMainWindow"):
             err, win = AX.AXUIElementCopyAttributeValue(app_el, attr, None)
             if err == AX.kAXErrorSuccess and win is not None:
@@ -365,6 +485,8 @@ class MacBackend:
                 continue
             if name in ("AXPosition", "AXSize"):
                 v = self._unpack(v, name)
+            elif name == "AXURL":
+                v = str(v.absoluteString()) if hasattr(v, "absoluteString") else str(v)
             elif name == "AXValue" and not isinstance(v, (str, int, float)):
                 v = None                       # attributed strings, element refs, ranges: not useful
             out[name] = v
@@ -679,6 +801,10 @@ class MacSystem(MacBackend):
                 time.sleep(0.01)
 
     # ---- apps & screenshots
+    def open_url(self, url: str, browser: str) -> bool:
+        import subprocess
+        return subprocess.run(["open", "-a", browser, url], capture_output=True, timeout=15).returncode == 0
+
     def open_app(self, name: str) -> bool:
         import subprocess
         return subprocess.run(["open", "-a", name], capture_output=True, timeout=15).returncode == 0
@@ -761,7 +887,8 @@ class MacController:
         return snap
 
     # ------------------------------------------------------------------ guards
-    def _guard(self, write: bool) -> ActionResult | None:
+    def _guard(self, write: bool, page: bool = True) -> ActionResult | None:
+        """page=False: an action that's fine on a page whose address can't be read (scrolling)."""
         self.stop.check()
         if self.sys.screen_locked():
             return ActionResult(False, "The screen is locked, so I won't touch anything.")
@@ -770,13 +897,20 @@ class MacController:
             if dialog:
                 return ActionResult(False, f"Refused: a system dialog from {dialog} is showing. I won't act over it.")
         app = self.sys.focused_app()
-        verdict = self.policy.classify(app, self._window_title(app))
+        from blink.control.safety import bad_scheme, is_browser
+        browser = app is not None and is_browser(app.name)
+        url = page_url(self.sys, app) if browser else ""      # read fresh before every action: a click can navigate
+        verdict = self.policy.classify(app, self._window_title(app), url)
         if not verdict.can_read:
             return ActionResult(False, f"Refused: {verdict.reason}.")
         if write and verdict.kind == "view_only":
             return ActionResult(False, f"Refused: {verdict.reason}.")
         if write and verdict.kind == "needs_approval":
             return ActionResult(False, f"Paused: {verdict.reason}. Ask Chad first.", needs_approval=app.name)
+        if write and browser and bad_scheme(url):
+            return ActionResult(False, f"Refused: this page is a {bad_scheme(url)}: address. I only read those.")
+        if write and browser and page and not url:
+            return ActionResult(False, "Refused: I can't read this page's address, so I'll only read and scroll here.")
         return None
 
     def _guard_point(self, x: float, y: float) -> ActionResult | None:
@@ -917,6 +1051,12 @@ class MacController:
         refused = self._guard(WRITE)
         if refused:
             return self._done("type_text", args, refused)
+        from blink.control.safety import bad_scheme, blocked_site
+        word = text.strip()
+        if bad_scheme(word):
+            return self._done("type_text", args, ActionResult(False, f"Refused: I don't enter {bad_scheme(word)}: addresses."))
+        if word and " " not in word and "." in word and blocked_site(word):
+            return self._done("type_text", args, ActionResult(False, f"Refused: {blocked_site(word)}."))
         if element is not None:
             el, err = self._element(element, label)
             if err:
@@ -978,7 +1118,7 @@ class MacController:
     def scroll(self, direction: str, amount: int = 3, element: int | None = None, x: float | None = None,
                y: float | None = None, display: int | None = None) -> ActionResult:
         args = {"direction": direction, "amount": amount, "element": element, "x": x, "y": y, "display": display}
-        refused = self._guard(WRITE)
+        refused = self._guard(WRITE, page=False)
         if refused:
             return self._done("scroll", args, refused)
         amount = max(1, min(int(amount), 15))
@@ -1007,6 +1147,56 @@ class MacController:
             self.sys.move_mouse(*point)
             self.sys.scroll(dy, dx)
         return self._after("scroll", args, f"Scrolled {direction} {amount}.")
+
+    def read_text(self) -> ActionResult:
+        """The words visible in the window (the page, in a browser), in reading order."""
+        refused = self._guard(READ)
+        if refused:
+            return self._done("read_text", {}, refused)
+        text, note = read_text(self.sys)
+        body = text or "(no readable text)"
+        if note:
+            body += f"\n({note})"
+        return self._done("read_text", {}, ActionResult(True, "Text on screen:\n" + body))
+
+    def open_url(self, url: str, browser: str | None = None) -> ActionResult:
+        """Open an address in a new tab (Safari, Chrome...). Refuses blocked sites and javascript:/data:/file:."""
+        from blink.control.safety import bad_scheme, blocked_site, is_browser, url_host
+        args = {"url": url, "browser": browser}
+        self.stop.check()
+        if self.sys.screen_locked():
+            return self._done("open_url", args, ActionResult(False, "The screen is locked, so I won't touch anything."))
+        url = (url or "").strip()
+        if bad_scheme(url):
+            return self._done("open_url", args, ActionResult(False, f"Refused: I don't open {bad_scheme(url)}: addresses."))
+        if "://" in url and not url.lower().startswith(("http://", "https://")):
+            return self._done("open_url", args, ActionResult(False, "Refused: only http and https addresses."))
+        if "://" not in url:
+            url = "https://" + url
+        why = blocked_site(url)
+        if why:
+            return self._done("open_url", args, ActionResult(False, f"Refused: {why}."))
+        front = self.sys.focused_app()
+        name = browser or (front.name if front and is_browser(front.name) else "Safari")
+        if not is_browser(name):
+            return self._done("open_url", args, ActionResult(False, f"{name} isn't a web browser."))
+        verdict = self.policy.classify(AppInfo(-1, name))
+        if verdict.kind == "blocked" or verdict.kind == "view_only":
+            return self._done("open_url", args, ActionResult(False, f"Refused: {verdict.reason}."))
+        if verdict.kind == "needs_approval":
+            return self._done("open_url", args, ActionResult(False, f"Paused: {verdict.reason}. Ask Chad first.",
+                                                             needs_approval=name))
+        if not self.sys.open_url(url, name):
+            return self._done("open_url", args, ActionResult(False, f"{name} couldn't open that address."))
+        host = url_host(url)
+        for _ in range(50):                       # up to ~5 s for the new tab to show that site
+            self.stop.check()
+            app = self.sys.focused_app()
+            if app and app.name.lower() == name.lower() and url_host(page_url(self.sys, app)).endswith(
+                    host.removeprefix("www.")):
+                break
+            self.sleep(0.1)
+        return self._after("open_url", args, f"Opened {url} in a new {name} tab.")
 
     def wait(self, seconds: float) -> ActionResult:
         seconds = max(0.1, min(float(seconds), 5.0))
