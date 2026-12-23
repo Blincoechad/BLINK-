@@ -21,8 +21,9 @@
 | `test_proactive.py` | Calendar 30/10-min alerts, email candidates (private), job status changes, importance filter, quiet hours, hold/resume, briefing |
 | `test_smarthome.py` | Home Assistant lights / plugs / thermostat (fake HA) |
 | `test_control_mac.py` | Screen control eyes: accessibility reader (breadth-first, caps, labels, invisible marks) |
-| `test_control_hands.py` | Coordinates on the real 3-display layout, key parsing, blocked / view-only / `*` apps, spoken-yes rules (Calculator, Finder, unfamiliar apps), password fields, typing only into real text fields, keyboard focus re-checks, mouse/Esc stop, demo |
+| `test_control_hands.py` | Coordinates on the real 3-display layout, key parsing, blocked / editor / `*` apps, spoken-yes rules (Calculator, Finder, unfamiliar apps), password fields, typing only into real text fields, keyboard focus re-checks, mouse/Esc stop, demo |
 | `test_control_web.py` | Safari/Chrome: blocked sites by real domain, address re-checked every step, read-only when unreadable, `javascript:`/`data:`/`file:`, Return in address/search vs other fields, big pages, Chrome's squashed off-screen items, on-screen orders on ordinary articles |
+| `test_control_settings.py` | System Settings: "Settings" alias, moving between panes never asks, ordinary panes free, sensitive and unidentified panes ask before changes, Wi-Fi off asks, Update Now asks once then clicks, password prompts and pop-ups pause the job; editors and terminals ask before typing/keys/Run with a read-back that stays out of logs; common words (Gemini, Discover, Chase...) no longer block; refusals say what to do |
 | `test_control_session.py` | Whole jobs through the real MCP relay + socket with a fake `claude`: yes/resume/changed-screen, sends never run without a yes, hostile text, limits, stand down, socket permissions, redaction, orb state, start/end lines |
 
 Screen-control tests never touch the real Mac, and since 2026-12-23 no test writes to the real usage
@@ -102,7 +103,8 @@ Start with `./run_blink.sh` unless noted. Tick as you go.
 - [ ] "Blink, switch Calendar to week view": one line at the start, a green ring on Week, orb shows "Controlling your Mac", one line at the end.
 - [ ] "Blink, click the first result" with a search open in Safari or Chrome.
 - [ ] Move the mouse during a job: stops within half a second. Same for "stand down" and Esc.
-- [ ] "Blink, type my password into this page" / "open System Settings and turn off Wi-Fi": refused.
+- [ ] "Blink, type my password into this page": refused. "Open System Settings and turn off Wi-Fi": opens it, then asks before turning Wi-Fi off (say no).
+- [ ] "Blink, open Settings and go to Displays" / "open Sound settings": no questions. "Click Update Now in Settings": asks first. "Open Privacy and Security": opens without asking, changes nothing.
 - [ ] Fake Send page (`scripts/fake_outbox_server.sh`): BLINK asks before Send. Say no, then try again and say yes.
 
 ### Orb & HUD

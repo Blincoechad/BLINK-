@@ -69,7 +69,8 @@
 
 ## Screen control (branch `feat/screen-control`, 2026-12-21 to 2026-12-23)
 BLINK operates Mac apps through Claude Code on the subscription (`claude -p` with only BLINK's own MCP tools).
-Every check runs in Python: blocked apps and sites, view-only apps, password fields, spoken yes, limits, stopping.
+Every check runs in Python: blocked apps and sites, editors that ask before typing, password fields, spoken yes,
+limits, stopping.
 - Phase 1, eyes: accessibility reader, `--inspect`. Phase 2, hands: press/click/type/keys/scroll, per-display
   coordinates, keys sent to the checked app's process, `--demo`. Phase 3, brain: MCP relay → owner-only Unix
   socket → job runner, pause for a yes and `--resume`, session files deleted, limits, stand-down listener.
@@ -83,6 +84,14 @@ Every check runs in Python: blocked apps and sites, view-only apps, password fie
 - Part E: real checks; see docs/TESTING.md → "Screen control: real checks".
 - Phase 4: orb state "Controlling your Mac" (green), a ring where BLINK is about to click (click-through overlay
   per display, hidden before the click lands), one line at the start and the job's own line at the end.
+- System Settings (branch `feat/screen-control-settings`, 2026-12-23): no longer blocked. "Settings" and
+  "System Preferences" open it. Moving between panes, searching and reading never ask; ordinary panes work freely.
+  Changes in sensitive panes (Privacy & Security, Touch ID & Password, Lock Screen, Users & Groups, Apple Account /
+  iCloud, Sharing, Login Items, VPN / filters, Wallet, Software Update, Transfer or Reset) or unidentified panes need
+  a spoken yes, judged from the sidebar section plus the window title; so does turning Wi-Fi off. Terminals and
+  editors: read, scroll and click freely; typing, keys and Run/Debug/Build ask with a read-back (kept out of logs).
+  Apps are blocked by bundle id or exact name, sites by real domain: words like "Gemini", "Discover" or "Chase"
+  no longer block. A system pop-up (password prompt, alert) pauses the job and names whose pop-up it is.
 - Found and fixed: screen-control tests were writing fake usage into the real `blink.db`, using up BLINK's daily
   Claude Code soft limit (185 fake rows removed on 2026-12-23; backup kept in the session scratchpad).
 

@@ -30,6 +30,8 @@ def _fail(r, what: str) -> dict:
 @tool("open_app", "Open (launch) a Mac application by name, e.g. Safari, Spotify, Visual Studio Code.",
       {"app": {"type": "string"}}, required=["app"], category="mac")
 async def open_app(app: str):
+    from blink.control.safety import canonical_app_name
+    app = canonical_app_name(app)          # "Settings" / "System Preferences" -> "System Settings"
     r = await run(["open", "-a", app])
     if not r.ok:
         return {"error": f"I couldn't find an app called {app}"}

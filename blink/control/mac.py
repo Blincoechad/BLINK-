@@ -42,6 +42,10 @@ ACTIONABLE_ROLES = {
 TEXT_ROLES = {"AXStaticText", "AXHeading"}
 TYPABLE_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXDateField"}
 SECURE_SUBROLES = {"AXSecureTextField"}
+LOCKED = "The screen is locked, so I won't touch anything. Unlock your Mac and ask again."
+SECURE_INPUT = ("Refused: a password field is active somewhere (macOS Secure Input is on), so I won't type. "
+                "Finish or close that password prompt, then ask again.")
+PASSWORD_FIELD = "Refused: that's a password field. I never type into those; please type it yourself."
 
 ATTRS = ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXPlaceholderValue", "AXHelp",
          "AXIdentifier", "AXEnabled", "AXFocused", "AXSelected", "AXPosition", "AXSize"]
@@ -323,6 +327,40 @@ def page_url(backend: Backend, app: AppInfo, max_nodes: int = 400) -> str:
         queue.extend(backend.children(el))
     if bar and " " not in bar and "." in bar:
         return bar if "://" in bar else "https://" + bar
+    return ""
+
+
+def settings_place(backend: Backend, app: AppInfo | None, max_nodes: int = 400) -> tuple[str, str]:
+    """System Settings: (sidebar section, window title), e.g. ("Privacy & Security", "Accessibility").
+    The section is the selected row of the sidebar; "" when it can't be read."""
+    if app is None:
+        return "", ""
+    win = backend.window(app)
+    if win is None:
+        return "", ""
+    title = str(backend.attrs(win, ["AXTitle"]).get("AXTitle") or "")
+    queue, seen = [win], 0
+    while queue and seen < max_nodes:
+        el = queue.pop(0)
+        seen += 1
+        a = backend.attrs(el, ["AXRole", "AXDescription", "AXIdentifier"])
+        if a.get("AXRole") == "AXOutline" and str(a.get("AXDescription") or "").lower() == "sidebar":
+            rows = backend.attrs(el, ["AXSelectedRows"]).get("AXSelectedRows") or []
+            return (_row_text(backend, rows[0]) if rows else ""), title
+        queue.extend(backend.children(el))
+    return "", title
+
+
+def _row_text(backend: Backend, row: Any, depth: int = 0) -> str:
+    a = backend.attrs(row, ["AXValue", "AXTitle", "AXDescription"])
+    for k in ("AXValue", "AXTitle", "AXDescription"):
+        if isinstance(a.get(k), str) and a[k].strip():
+            return a[k].strip()
+    if depth < 4:
+        for c in backend.children(row):
+            t = _row_text(backend, c, depth + 1)
+            if t:
+                return t
     return ""
 
 
@@ -671,8 +709,29 @@ SYSTEM_DIALOG_OWNERS = {
     "tccd", "authenticationservicesagent", "localauthenticationremoteservice", "screensaverengine",
     "corelocationagent", "bluetoothuiserver", "nbagent", "softwareupdatenotificationmanager", "loginwindow",
 }
-# (Apps such as System Settings, Keychain Access or Passwords aren't dialogs: an open window of theirs
-# doesn't stop work elsewhere. They're blocked by safety.Policy whenever they are the app in front.)
+# (Apps such as Keychain Access or Passwords aren't dialogs: an open window of theirs doesn't stop work
+# elsewhere. They're blocked by safety.Policy whenever they are the app in front.)
+PASSWORD_PROMPT_OWNERS = {"securityagent", "coreautha", "localauthenticationremoteservice",
+                          "authenticationservicesagent"}
+DIALOG_KINDS = {
+    "usernotificationcenter": "a system alert", "coreservicesuiagent": "macOS's \"are you sure you want to open "
+    "this?\" check", "universalaccessauthwarn": "an Accessibility permission request",
+    "tccd": "a privacy permission request", "corelocationagent": "a Location Services request",
+    "bluetoothuiserver": "a Bluetooth pop-up", "softwareupdatenotificationmanager": "a Software Update pop-up",
+    "screensaverengine": "the screen saver", "loginwindow": "the macOS login window", "nbagent": "a system pop-up",
+}
+
+
+def describe_dialog(owner: str, title: str = "") -> str:
+    """What to tell Chad about a system pop-up: which app it belongs to, and what to do."""
+    o = (owner or "").lower()
+    named = f' ("{title}")' if title else ""
+    if o in PASSWORD_PROMPT_OWNERS:
+        return (f"macOS is asking for your password or Touch ID{named}, from {owner}. I never type your Mac "
+                "password, so please finish that step yourself, then say yes and I'll carry on")
+    kind = DIALOG_KINDS.get(o, "a system pop-up")
+    return (f"{kind[0].upper() + kind[1:]} from {owner}{named} is in the way. Please deal with it, "
+            "then say yes and I'll carry on")
 
 
 class MacSystem(MacBackend):
@@ -739,6 +798,16 @@ class MacSystem(MacBackend):
             # Background windows (loginwindow, Window Server) sit at hugely negative levels: ignore them.
             if owner.lower() in SYSTEM_DIALOG_OWNERS and int(w.get("kCGWindowLayer", 0)) >= 0:
                 return owner
+        return ""
+
+    def dialog_title(self, owner: str) -> str:
+        """The window name of the system dialog from `owner` (needs Screen Recording; "" if unreadable)."""
+        Q = self.Q
+        for w in Q.CGWindowListCopyWindowInfo(Q.kCGWindowListOptionOnScreenOnly, Q.kCGNullWindowID) or []:
+            if str(w.get("kCGWindowOwnerName") or "") == owner and int(w.get("kCGWindowLayer", 0)) >= 0:
+                name = str(w.get("kCGWindowName") or "").strip()
+                if name:
+                    return name[:80]
         return ""
 
     def same_element(self, a: Any, b: Any) -> bool:
@@ -862,6 +931,7 @@ class ActionResult:
     snapshot: WindowSnapshot | None = None
     needs_approval: str = ""        # app name BLINK must ask about before continuing
     shot: Shot | None = None
+    dialog: str = ""                # a system pop-up is in the way: what to tell Chad (the job pauses)
 
     def report(self) -> str:
         """What the model sees: the outcome, then the fresh element list."""
@@ -923,11 +993,11 @@ class MacController:
         """page=False: an action that's fine on a page whose address can't be read (scrolling)."""
         self.stop.check()
         if self.sys.screen_locked():
-            return ActionResult(False, "The screen is locked, so I won't touch anything.")
+            return ActionResult(False, LOCKED)
         if write:
-            dialog = self.sys.system_dialog()
-            if dialog:
-                return ActionResult(False, f"Refused: a system dialog from {dialog} is showing. I won't act over it.")
+            blocked = self._dialog_block()
+            if blocked:
+                return blocked
         app = self.sys.focused_app()
         from blink.control.safety import bad_scheme, is_browser
         browser = app is not None and is_browser(app.name)
@@ -935,22 +1005,37 @@ class MacController:
         verdict = self.policy.classify(app, self._window_title(app), url)
         if not verdict.can_read:
             return ActionResult(False, f"Refused: {verdict.reason}.")
-        if write and verdict.kind == "view_only":
-            return ActionResult(False, f"Refused: {verdict.reason}.")
         if write and verdict.kind == "needs_approval":
             return ActionResult(False, f"Paused: {verdict.reason}. Ask Chad first.", needs_approval=app.name)
         if write and browser and bad_scheme(url):
-            return ActionResult(False, f"Refused: this page is a {bad_scheme(url)}: address. I only read those.")
+            return ActionResult(False, f"Refused: this page is a {bad_scheme(url)}: address, and I only read those. "
+                                "Open an ordinary web address and ask again.")
         if write and browser and page and not url:
-            return ActionResult(False, "Refused: I can't read this page's address, so I'll only read and scroll here.")
+            return ActionResult(False, "Refused: I can't read this page's address, so I'll only read and scroll here. "
+                                "Reload the page or click its address bar, then ask again.")
         return None
+
+    def _dialog_block(self, just: bool = False) -> ActionResult | None:
+        """A system pop-up is showing: refuse this step and tell Chad whose pop-up it is (the job pauses)."""
+        owner = self.sys.system_dialog()
+        if not owner:
+            return None
+        title = ""
+        try:
+            title = self.sys.dialog_title(owner) if hasattr(self.sys, "dialog_title") else ""
+        except Exception:
+            title = ""
+        tell = describe_dialog(owner, title)
+        return ActionResult(False, f"Paused: a system dialog from {owner} {'just appeared' if just else 'is showing'}"
+                                   f", so I won't act over it. {tell}.", dialog=tell)
 
     def _guard_point(self, x: float, y: float) -> ActionResult | None:
         """A mouse click lands on whatever is at that point: check that app too."""
         app = self.sys.app_at(x, y)
         verdict = self.policy.classify(app)
         if app is None:
-            return ActionResult(False, f"Refused: I can't tell what is at ({x:.0f}, {y:.0f}).")
+            return ActionResult(False, f"Refused: I can't tell what is at ({x:.0f}, {y:.0f}). Read the window "
+                                "again and use a numbered element.")
         if verdict.kind == "needs_approval":
             return ActionResult(False, f"Paused: {verdict.reason}. Ask Chad first.", needs_approval=app.name)
         if not verdict.can_write:
@@ -1035,9 +1120,9 @@ class MacController:
             if refused:
                 return self._done(name, args, refused)
         self.stop.check()
-        dialog = self.sys.system_dialog()
-        if dialog:
-            return self._done(name, args, ActionResult(False, f"Refused: a system dialog from {dialog} just appeared."))
+        blocked = self._dialog_block(just=True)
+        if blocked:
+            return self._done(name, args, blocked)
         with self.stop.own_mouse_move(px, py):
             self.sys.click(px, py, 2 if double else 1)
         return self._after(name, args, f"{'Double-clicked' if double else 'Clicked'} {what}.")
@@ -1050,22 +1135,24 @@ class MacController:
         not just the top window), with a readable, non-secure focused element and no system dialog.
         Anything unconfirmed is a refusal, never a guess.
         """
-        dialog = self.sys.system_dialog()
-        if dialog:
-            return None, None, ActionResult(False, f"Refused: a system dialog from {dialog} is showing.")
+        blocked = self._dialog_block()
+        if blocked:
+            return None, None, blocked
         if self.sys.secure_input_on():
-            return None, None, ActionResult(False, "Refused: a password field is active (macOS Secure Input is on).")
+            return None, None, ActionResult(False, SECURE_INPUT)
         app = self.sys.focused_app()
         if app is None or self.sys.is_frontmost(app) is not True:
-            return None, None, ActionResult(False, "Refused: I can't confirm which app has keyboard focus.")
+            return None, None, ActionResult(False, "Refused: I can't confirm which app has keyboard focus. Click the "
+                                            "window you want and ask again.")
         el = self.sys.focused_element(app)
         if el is None:
             if not require_field:
                 return app, None, None            # a shortcut can go to an app with no focused field
-            return app, None, ActionResult(False, "Refused: I can't tell which field has focus, so I won't type.")
+            return app, None, ActionResult(False, "Refused: I can't tell which field has focus, so I won't type. "
+                                           "Click into the field and ask again.")
         a = self.sys.attrs(el, ["AXRole", "AXSubrole"])
         if str(a.get("AXSubrole") or "") in SECURE_SUBROLES:
-            return app, el, ActionResult(False, "Refused: that's a password field. I never type into those.")
+            return app, el, ActionResult(False, PASSWORD_FIELD)
         if require_field and str(a.get("AXRole") or "") not in TYPABLE_ROLES:
             # Without a text field, letters act as shortcuts (in Gmail one key archives or deletes).
             return app, el, ActionResult(False, "Refused: no text field has focus, so typed letters could act as "
@@ -1078,9 +1165,11 @@ class MacController:
         if refused:
             return refused
         if now_app.pid != app.pid:
-            return ActionResult(False, f"Refused: keyboard focus moved to {now_app.name}.")
+            return ActionResult(False, f"Refused: keyboard focus moved to {now_app.name}, so I stopped typing. "
+                                "Click back into the field and ask again.")
         if el is not None and not self.sys.same_element(now_el, el):
-            return ActionResult(False, "Refused: the focused field changed.")
+            return ActionResult(False, "Refused: the focused field changed, so I stopped. Click back into the field "
+                                "and ask again.")
         return None
 
     def type_text(self, text: str, element: int | None = None, label: str | None = None) -> ActionResult:
@@ -1099,7 +1188,7 @@ class MacController:
             if err:
                 return self._done("type_text", args, err)
             if el.secure:
-                return self._done("type_text", args, ActionResult(False, "Refused: that's a password field. I never type into those."))
+                return self._done("type_text", args, ActionResult(False, PASSWORD_FIELD))
             if el.role not in TYPABLE_ROLES:
                 return self._done("type_text", args, ActionResult(
                     False, f"Refused: [{element}] is a {el.role}, not a text field, so I won't type into it."))
@@ -1203,7 +1292,7 @@ class MacController:
         args = {"url": url, "browser": browser}
         self.stop.check()
         if self.sys.screen_locked():
-            return self._done("open_url", args, ActionResult(False, "The screen is locked, so I won't touch anything."))
+            return self._done("open_url", args, ActionResult(False, LOCKED))
         url = (url or "").strip()
         if bad_scheme(url):
             return self._done("open_url", args, ActionResult(False, f"Refused: I don't open {bad_scheme(url)}: addresses."))
@@ -1219,7 +1308,7 @@ class MacController:
         if not is_browser(name):
             return self._done("open_url", args, ActionResult(False, f"{name} isn't a web browser."))
         verdict = self.policy.classify(AppInfo(-1, name))
-        if verdict.kind == "blocked" or verdict.kind == "view_only":
+        if verdict.kind == "blocked":
             return self._done("open_url", args, ActionResult(False, f"Refused: {verdict.reason}."))
         if verdict.kind == "needs_approval":
             return self._done("open_url", args, ActionResult(False, f"Paused: {verdict.reason}. Ask Chad first.",
@@ -1245,10 +1334,12 @@ class MacController:
         return self.read()
 
     def open_app(self, name: str) -> ActionResult:
+        from blink.control.safety import canonical_app_name
         args = {"app": name}
+        name = canonical_app_name(name)        # "Settings" / "System Preferences" -> "System Settings"
         self.stop.check()
         if self.sys.screen_locked():
-            return self._done("open_app", args, ActionResult(False, "The screen is locked, so I won't touch anything."))
+            return self._done("open_app", args, ActionResult(False, LOCKED))
         verdict = self.policy.classify(AppInfo(-1, name))
         if verdict.kind == "blocked":
             return self._done("open_app", args, ActionResult(False, f"Refused: {verdict.reason}."))
@@ -1256,13 +1347,21 @@ class MacController:
             return self._done("open_app", args, ActionResult(False, f"Paused: {verdict.reason}. Ask Chad first.",
                                                              needs_approval=name))
         if not self.sys.open_app(name):
-            return self._done("open_app", args, ActionResult(False, f"I couldn't find an app called {name}."))
-        for _ in range(30):                       # up to ~3 s for it to come to the front
+            return self._done("open_app", args, ActionResult(False, f"I couldn't find an app called {name}. "
+                                                             "Check the name and ask again."))
+        for _ in range(50):                       # up to ~5 s for that very app to come to the front
             self.stop.check()
             app = self.sys.focused_app()
             if app and app.name.lower() == name.lower() and self.sys.window(app) is not None:
                 break
             self.sleep(0.1)
+        else:
+            front = self.sys.focused_app()
+            if front is None or front.name.lower() != name.lower():
+                self._read()
+                return self._done("open_app", args, ActionResult(
+                    False, f"I asked macOS to open {name}, but {front.name if front else 'nothing'} is still in front. "
+                    "Read the window before going on.", self.snapshot))
         return self._after("open_app", args, f"Opened {name}.")
 
     # ------------------------------------------------------------------ helpers
@@ -1321,14 +1420,15 @@ class MacController:
 
     def _front_only(self, app: Any) -> ActionResult | None:
         """Key presses with no focused field: still the same app frontmost, no dialog, no Secure Input."""
-        dialog = self.sys.system_dialog()
-        if dialog:
-            return ActionResult(False, f"Refused: a system dialog from {dialog} is showing.")
+        blocked = self._dialog_block()
+        if blocked:
+            return blocked
         if self.sys.secure_input_on():
-            return ActionResult(False, "Refused: a password field is active (macOS Secure Input is on).")
+            return ActionResult(False, SECURE_INPUT)
         now = self.sys.focused_app()
         if now is None or now.pid != app.pid or self.sys.is_frontmost(app) is not True:
-            return ActionResult(False, "Refused: keyboard focus moved away from the app I checked.")
+            return ActionResult(False, "Refused: keyboard focus moved away from the app I checked. Click back into "
+                                "it and ask again.")
         return None
 
     def _after(self, name: str, args: dict, text: str) -> ActionResult:

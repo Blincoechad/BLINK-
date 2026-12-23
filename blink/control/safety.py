@@ -2,11 +2,19 @@
 Screen control: which apps BLINK may touch. Enforced in Python before every action,
 whatever the model asks for.
 
-  blocked       never read or operated: password managers, Keychain Access, System Settings,
-                banking / trading apps and sites, BLINK's own windows
-  view_only     may be read and screenshotted, never clicked or typed into: terminals, code editors
+  blocked       never read or operated: password managers, Keychain Access, macOS password prompts,
+                banking / payment / trading apps (by bundle id or exact name) and sites (by real domain),
+                BLINK's own windows
+  editor        terminals and code editors: reading, scrolling and ordinary clicks are fine; typing, key
+                presses and Run / Debug / Build buttons need a spoken yes that reads back what would happen
   allowed       on SCREEN_CONTROL_APPS (or that list is "*"), or approved aloud for this job
   needs_approval  anything else: BLINK asks "yes" first (that approval lasts one job)
+
+System Settings is allowed. Opening it, moving between panes, searching, scrolling and reading never ask;
+ordinary panes (Displays, Sound, Wallpaper...) work like any app. Changing anything in a sensitive pane
+(Privacy & Security, Touch ID & Password, Lock Screen, Users & Groups, Apple Account / iCloud, Sharing,
+Login Items & Extensions, VPN and filters, Wallet & Apple Pay, Software Update, Transfer or Reset), or in a
+pane BLINK can't identify, needs a spoken yes; so does turning Wi-Fi off (BLINK's brain needs it).
 """
 from __future__ import annotations
 
@@ -19,34 +27,49 @@ if TYPE_CHECKING:
     from blink.control.mac import AppInfo
 
 BLOCKED_BUNDLES = {
-    "com.apple.keychainaccess", "com.apple.Passwords", "com.apple.systempreferences", "com.apple.Settings",
+    "com.apple.keychainaccess", "com.apple.Passwords",
     "com.apple.SecurityAgent", "com.apple.LocalAuthentication.UIAgent",
     "com.1password.1password", "com.agilebits.onepassword7", "com.bitwarden.desktop", "com.lastpass.LastPass",
     "com.dashlane.dashlanephonefinal", "org.keepassxc.keepassxc", "com.keepersecurity.keeper",
     "com.github.Electron",                                # BLINK's orb and HUD
 }
-# Banks and card issuers by name (whole words), for both app names and window titles / URLs.
-BANK_BRANDS = (
-    "chase", "wells fargo", "bank of america", "capital one", "citi", "citibank", "us bank", "pnc", "ally",
-    "discover", "american express", "amex", "truist", "td bank", "navy federal", "usaa", "synchrony", "barclays",
-    "hsbc", "santander", "regions", "fifth third", "huntington", "keybank", "m&t", "suncoast", "fidelity",
-)
-# Lower-case words that block an app by name, or a window by title / URL.
+# Exact app names (lower case, whole name) of password managers, banks, payment, trading and crypto apps.
+# Exact names, not words: an app merely containing "gemini", "discover" or "trading" isn't blocked.
+BLOCKED_APP_NAMES = {
+    "keychain access", "passwords", "1password", "1password 7", "1password 8", "bitwarden", "lastpass",
+    "dashlane", "keepassxc", "keepassx", "keeper password manager", "enpass", "nordpass", "proton pass",
+    "securityagent",
+    "robinhood", "webull", "thinkorswim", "trader workstation", "ibkr desktop", "schwab", "schwab mobile",
+    "fidelity investments", "fidelity active trader pro", "vanguard", "e*trade", "etrade", "power e*trade",
+    "tastytrade", "coinbase", "coinbase wallet", "binance", "kraken desktop", "kraken pro", "gemini exchange",
+    "exodus wallet", "ledger live", "trezor suite", "metamask", "paypal", "venmo", "cash app", "zelle",
+    "quicken", "quicken classic", "chase mobile", "bank of america", "wells fargo", "capital one",
+    "american express", "amex", "discover mobile", "ally mobile", "sofi", "chime", "navy federal", "usaa",
+    "citi mobile", "truist", "td bank", "pnc mobile", "us bank", "suncoast mobile",
+}
+# Lower-case words that block an app by name only when they can't mean anything else.
 BLOCKED_APP_WORDS = (
-    "1password", "bitwarden", "lastpass", "dashlane", "keepass", "keeper", "enpass", "nordpass", "proton pass",
-    "keychain", "passwords", "system settings", "system preferences", "blink",
-    "bank", "credit union", "robinhood", "webull", "schwab", "fidelity", "vanguard", "e*trade", "etrade",
-    "ameritrade", "thinkorswim", "interactive brokers", "tws", "coinbase", "binance", "kraken", "gemini",
-    "metamask", "ledger live", "trezor", "exodus", "paypal", "venmo", "cash app", "zelle", "sofi", "chime",
-    "quicken", "trading", "brokerage", "electron",
+    "1password", "bitwarden", "lastpass", "dashlane", "keepass", "keepassxc", "nordpass", "keychain",
+    "robinhood", "webull", "thinkorswim", "coinbase", "binance", "metamask", "trezor", "paypal", "venmo",
+    "quicken", "bank", "banking", "credit union", "blink", "electron",
 )
-BLOCKED_SITE_WORDS = (
-    "bank", "chase.com", "wellsfargo", "bankofamerica", "capitalone", "citi.com", "usbank", "pnc.com", "ally.com",
-    "discover.com", "americanexpress", "amex", "paypal", "venmo", "cash.app", "zelle", "robinhood", "webull",
-    "schwab", "fidelity", "vanguard", "etrade", "e*trade", "tdameritrade", "interactivebrokers", "coinbase",
-    "binance", "kraken", "crypto.com", "sofi.com", "chime.com", "brokerage", "credit union", "sign in to your account",
-    "1password", "bitwarden", "lastpass", "passwords.google",
-)
+# System Settings: every name he might use for it opens the real app.
+SETTINGS_BUNDLES = {"com.apple.systempreferences", "com.apple.Settings"}
+SETTINGS_ALIASES = {"settings", "system settings", "system preferences", "system prefs", "preferences",
+                    "settings app", "mac settings", "system settings.app", "system preferences.app"}
+SETTINGS_APP = "System Settings"
+
+
+def canonical_app_name(name: str) -> str:
+    """'Settings' / 'System Preferences' -> 'System Settings'; anything else unchanged."""
+    n = (name or "").strip()
+    return SETTINGS_APP if n.lower() in SETTINGS_ALIASES else n
+
+
+def is_settings(app_name: str = "", bundle_id: str = "") -> bool:
+    return (bundle_id or "") in SETTINGS_BUNDLES or (app_name or "").strip().lower() in SETTINGS_ALIASES
+
+
 # Sites blocked by their real domain (and every subdomain): banking, cards, payments, trading, crypto,
 # password managers, account settings. Matched against the page's address, never its title or text.
 BLOCKED_DOMAINS = (
@@ -107,16 +130,31 @@ def blocked_site(url: str) -> str:
     return ""
 
 
-VIEW_ONLY_BUNDLES = {
+def title_domain(text: str) -> str:
+    """A blocked site's domain written in a window title ("Sign in - chase.com"), or ""."""
+    t = (text or "").lower()
+    for d in BLOCKED_DOMAINS:
+        dom = d.partition("/")[0]
+        if re.search(r"(?<![a-z0-9.-])(?:[a-z0-9-]+\.)*" + re.escape(dom) + r"(?![a-z0-9-])", t):
+            return dom
+    return ""
+
+
+EDITOR_BUNDLES = {
     "com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "com.mitchellh.ghostty",
     "org.alacritty", "net.kovidgoyal.kitty", "com.microsoft.VSCode", "com.todesktop.230313mzl4w4u92",
     "com.apple.dt.Xcode", "com.sublimetext.4", "dev.zed.Zed", "com.panic.Nova", "com.jetbrains.pycharm",
     "com.jetbrains.intellij", "com.jetbrains.WebStorm",
 }
-VIEW_ONLY_WORDS = ("terminal", "iterm", "warp", "ghostty", "alacritty", "kitty", "visual studio code", "code",
-                   "cursor", "xcode", "sublime", "zed", "nova", "pycharm", "intellij", "webstorm", "windsurf")
+EDITOR_WORDS = ("terminal", "iterm", "warp", "ghostty", "alacritty", "kitty", "visual studio code", "code",
+                "cursor", "xcode", "sublime", "zed", "nova", "pycharm", "intellij", "webstorm", "windsurf")
 
-ALLOWED, VIEW_ONLY, BLOCKED, NEEDS_APPROVAL = "allowed", "view_only", "blocked", "needs_approval"
+ALLOWED, EDITOR, BLOCKED, NEEDS_APPROVAL = "allowed", "editor", "blocked", "needs_approval"
+VIEW_ONLY = EDITOR      # terminals and editors used to be view-only; now they're "editor" (ask before typing)
+
+
+def is_editor(app_name: str, bundle_id: str = "") -> bool:
+    return (bundle_id or "") in EDITOR_BUNDLES or _has_word((app_name or "").lower(), EDITOR_WORDS)
 
 
 @dataclass
@@ -126,11 +164,11 @@ class Verdict:
 
     @property
     def can_write(self) -> bool:
-        return self.kind == ALLOWED
+        return self.kind in (ALLOWED, EDITOR)      # editors: typing and keys still need a yes (needs_yes)
 
     @property
     def can_read(self) -> bool:
-        return self.kind in (ALLOWED, VIEW_ONLY, NEEDS_APPROVAL)
+        return self.kind in (ALLOWED, EDITOR, NEEDS_APPROVAL)
 
 
 @dataclass
@@ -141,11 +179,10 @@ class Policy:
 
     def classify(self, app: "AppInfo | None", window_title: str = "", url: str = "") -> Verdict:
         if app is None:
-            return Verdict(BLOCKED, "no app is in front")
-        name, bundle = app.name.lower(), (app.bundle_id or "")
-        if (app.pid in self.own_pids or bundle in BLOCKED_BUNDLES or _has_word(name, BLOCKED_APP_WORDS)
-                or _has_word(name, BANK_BRANDS)):
-            return Verdict(BLOCKED, f"{app.name} is off limits")
+            return Verdict(BLOCKED, "no app is in front. Click the window you want me to use and ask again")
+        why = self._blocked_app(app)
+        if why:
+            return Verdict(BLOCKED, why)
         if is_browser(app.name) and url:
             # A browser with a readable address: judge the site by its real domain only, so an article
             # that mentions a bank is fine and a look-alike title can't get a blocked site through.
@@ -153,14 +190,33 @@ class Policy:
             if why:
                 return Verdict(BLOCKED, why)
         else:
-            place = f"{window_title} {url}".lower()
-            if place.strip() and (_has_word(place, BLOCKED_SITE_WORDS) or _has_word(place, BANK_BRANDS)):
-                return Verdict(BLOCKED, "that page looks like banking, payments or passwords, which are off limits")
-        if bundle in VIEW_ONLY_BUNDLES or _has_word(name, VIEW_ONLY_WORDS):
-            return Verdict(VIEW_ONLY, f"{app.name} is view-only: I can look but not click or type")
+            # No address to go on (another app, or a page whose address can't be read): only a blocked
+            # domain written in the title counts, never a common word ("Chase", "Discover", "Gemini").
+            dom = title_domain(f"{window_title} {url}")
+            if dom:
+                return Verdict(BLOCKED, f"this window shows {dom}, a banking, payments, trading or passwords "
+                                        "site, which is off limits. You'll need to do that one yourself")
+        if is_settings(app.name, app.bundle_id or "") and norm_place(window_title) == "passwords":
+            return Verdict(BLOCKED, "the Passwords pane holds your saved passwords, which are off limits. "
+                                    "You'll need to do that one yourself")
         if self._listed(app):
+            if is_editor(app.name, app.bundle_id or ""):
+                return Verdict(EDITOR, f"{app.name} is a terminal or code editor: I'll ask before typing, "
+                                       "pressing keys or running anything")
             return Verdict(ALLOWED)
         return Verdict(NEEDS_APPROVAL, f"{app.name} isn't on my list of apps to control")
+
+    def _blocked_app(self, app: "AppInfo") -> str:
+        name, bundle = app.name.strip().lower(), (app.bundle_id or "")
+        if app.pid in self.own_pids or bundle == "com.github.Electron" or _has_word(name, ("blink", "electron")):
+            return f"{app.name} is my own window (the orb or HUD), which I never operate"
+        if bundle in ("com.apple.SecurityAgent", "com.apple.LocalAuthentication.UIAgent") or name == "securityagent":
+            return ("that's macOS asking for your password or Touch ID. I never type your Mac password: please "
+                    "finish that step yourself")
+        if bundle in BLOCKED_BUNDLES or name in BLOCKED_APP_NAMES or _has_word(name, BLOCKED_APP_WORDS):
+            return (f"{app.name} holds passwords, banking, payments or trading, which are off limits to me. "
+                    "You'll need to do that one yourself")
+        return ""
 
     def approve_for_job(self, app_name: str) -> None:
         self.approved.add(app_name.lower())
@@ -170,7 +226,9 @@ class Policy:
 
     def _listed(self, app: "AppInfo") -> bool:
         names = {a.strip().lower() for a in self.allowed_apps if a.strip()} | self.approved
-        if "*" in names:            # any app; blocked and view-only were already ruled out in classify()
+        if "*" in names:            # any app; blocked apps and sites were already ruled out in classify()
+            return True
+        if is_settings(app.name, app.bundle_id or "") and names & SETTINGS_ALIASES:
             return True
         return app.name.lower() in names or (app.bundle_id or "").lower() in names
 
@@ -178,6 +236,126 @@ class Policy:
 def _has_word(text: str, words: tuple[str, ...]) -> bool:
     """Whole-word (or whole-phrase) match, so 'code' matches 'Code' but not 'Xcode' or 'barcode'."""
     return any(re.search(r"(?<![a-z0-9])" + re.escape(w) + r"(?![a-z0-9])", text) for w in words)
+
+
+# ---------------------------------------------------------------------------- System Settings panes
+def norm_place(text: str) -> str:
+    """'Wi‑Fi' (non-breaking hyphen), 'Privacy & Security', 'Chad, Apple Account' -> comparable lower case."""
+    t = (text or "").lower().replace("\u2011", "-").replace("\u2010", "-").replace("\u2013", "-")
+    t = t.replace("&", "and").replace("\u2026", "").replace("...", "")
+    return re.sub(r"\s+", " ", t).strip(" .")
+
+
+# Sidebar sections and sub-panes where changing anything needs a spoken yes (opening them doesn't).
+SENSITIVE_PANES = {
+    "privacy and security", "security and privacy", "security", "filevault", "lockdown mode",
+    "touch id and password", "login password", "touch id", "lock screen", "users and groups",
+    "apple account", "apple id", "icloud", "family", "family sharing", "internet accounts", "game center",
+    "screen time", "passwords", "autofill and passwords", "sharing", "login items", "login items and extensions",
+    "extensions", "vpn", "vpn and filters", "filters", "network filters", "firewall", "wallet and apple pay",
+    "software update", "transfer or reset", "device management", "profiles", "startup disk",
+}
+# Panes where ordinary rules apply (the usual spoken-yes words still ask: "Update", "Delete"...).
+ORDINARY_PANES = {
+    "wi-fi", "bluetooth", "network", "battery", "energy", "energy saver", "general", "about", "storage",
+    "applecare and warranty", "airdrop and handoff", "date and time", "language and region", "time machine",
+    "appearance", "desktop and dock", "displays", "menu bar", "control center", "siri", "apple intelligence and siri",
+    "spotlight", "wallpaper", "screen saver", "notifications", "sound", "focus", "keyboard", "mouse",
+    "trackpad", "game controllers", "printers and scanners", "accessibility", "zoom", "voiceover", "display",
+    "spoken content", "pointer control", "hearing devices", "audio", "captions", "live captions",
+    "ethernet", "thunderbolt bridge", "night shift", "text input", "keyboard shortcuts", "dictation",
+    "widgets", "stage manager", "hot corners", "battery health", "options", "cds and dvds", "fonts",
+}
+# Sub-panes reached from a sensitive section (Privacy & Security > Camera...): navigation, not a change.
+SETTINGS_SUBPANES = {
+    "location services", "calendars", "contacts", "files and folders", "full disk access", "home",
+    "media and apple music", "passkeys access for web browsers", "photos", "reminders", "accessibility",
+    "app management", "automation", "bluetooth", "camera", "microphone", "input monitoring", "screen recording",
+    "screen and system audio recording", "developer tools", "analytics and improvements", "apple advertising",
+    "remote desktop", "speech recognition", "motion and fitness", "local network", "focus", "security",
+    "filevault", "lockdown mode", "extensions", "login items", "nfc and smartcard",
+}
+SETTINGS_PLACES = SENSITIVE_PANES | ORDINARY_PANES | SETTINGS_SUBPANES
+# Controls that change a setting (a sidebar row, a sub-pane button or the search field just navigates).
+CHANGE_ROLES = {"AXCheckBox", "AXSwitch", "AXSlider", "AXPopUpButton", "AXRadioButton", "AXMenuItem",
+                "AXIncrementor", "AXComboBox", "AXTextField", "AXTextArea", "AXMenuButton", "AXColorWell",
+                "AXDateField", "AXSegmentedControl"}
+NAV_ROLES = {"AXStaticText", "AXRow", "AXCell", "AXOutlineRow", "AXDisclosureTriangle", "AXHeading", "AXImage",
+             "AXGroup", "AXScrollBar", "AXValueIndicator"}
+NAV_BUTTONS = {"back", "forward", "search", "show all", "close window", "minimize window", "zoom window",
+               "help", "done", "cancel", "learn more"}
+
+
+def settings_pane_kind(section: str, pane: str) -> str:
+    """'sensitive', 'ordinary' or 'unknown' for System Settings' sidebar section + window title (sub-pane)."""
+    places = [norm_place(p) for p in (section, pane) if norm_place(p)]
+    if any(p in SENSITIVE_PANES or "apple account" in p or "icloud" in p for p in places):
+        return "sensitive"
+    sec = norm_place(section)
+    if sec and sec in ORDINARY_PANES and (not norm_place(pane) or norm_place(pane) in SETTINGS_PLACES):
+        return "ordinary"
+    if not sec and places and all(p in ORDINARY_PANES for p in places) and places[0] not in SETTINGS_SUBPANES:
+        return "ordinary"     # sidebar unreadable: only a pane name that can't be a sensitive sub-pane
+    return "unknown"
+
+
+def settings_where(section: str, pane: str) -> str:
+    """'Privacy & Security > FileVault', or just 'Sound' when the pane is the section itself."""
+    if not pane or norm_place(section) == norm_place(pane):
+        return section
+    return f"{section} > {pane}" if section else pane
+
+
+def _settings_nav(label: str, role: str) -> bool:
+    """Clicking this only moves around System Settings (a sidebar row, a sub-pane button, Back, Search)."""
+    t = norm_place(label)
+    head = norm_place(label.split(",")[0]) if label else ""
+    if role in NAV_ROLES and role != "AXImage":
+        return True
+    if role in ("AXButton", "AXMenuButton", "AXLink", "") and t in NAV_BUTTONS:
+        return True
+    if role in ("AXButton", "AXLink", "") and (head in SETTINGS_PLACES or t in SETTINGS_PLACES):
+        return True
+    return False
+
+
+def wifi_off(label: str, role: str, value: str = "") -> bool:
+    """Would this click turn Wi-Fi off? (a Wi-Fi switch that's on or unknown, or a 'Turn Wi-Fi Off' item)"""
+    t = norm_place(label)
+    if "wi-fi" not in t and "wifi" not in t:
+        return False
+    if "off" in t.split() or "disconnect" in t.split():
+        return True
+    return role in ("AXCheckBox", "AXSwitch", "AXMenuItem") and str(value).strip().lower() not in ("0", "false", "off")
+
+
+def _settings_yes(app_name: str, label: str, role: str, section: str, pane: str, value: str,
+                  keys: str = "", focused_role: str = "", focused_label: str = "") -> str | None:
+    """System Settings' own rules. None = fall through to the general rules."""
+    kind = settings_pane_kind(section, pane)
+    where = settings_where(section, pane)
+    if keys:
+        combo = keys.lower().replace(" ", "")
+        if focused_role in ("AXSearchField",) or "search" in norm_place(focused_label):
+            return ""                       # typing in / submitting the search field just navigates
+        if combo in NAV_KEYS - {"space", "shift+space"} or combo in ("cmd+f", "cmd+[", "cmd+]", "cmd+l"):
+            return ""
+        if kind != "ordinary":
+            what = "space toggles the focused switch" if combo == "space" else f"pressing {keys} may change it"
+            return (f"that would change a setting in {where or 'a System Settings pane I can\'t identify'} "
+                    f"({what})")
+        return None
+    if wifi_off(label, role, value):
+        return "turning Wi-Fi off would cut me off from my brain"
+    t = norm_place(label)
+    if _settings_nav(label, role):
+        return ""
+    if kind == "ordinary":
+        return None
+    if kind == "unknown":
+        return (f"I can't tell which System Settings pane {('this (' + where + ')') if where else 'this'} is, "
+                f"so I'll check before changing '{label or 'that control'}'")
+    return f"'{label or 'that control'}' would change a setting in {where}"
 
 
 # ---------------------------------------------------------------------------- spoken yes
@@ -191,7 +369,7 @@ RISKY_WORDS = (
     "change password", "reset", "deactivate", "close account", "share", "invite", "accept", "decline",
     "upload", "download", "install", "uninstall", "update", "upgrade", "allow", "grant", "approve", "book",
     "reserve", "schedule send", "comment", "follow", "unfollow", "repost", "retweet", "like", "vote", "rsvp",
-    "join", "eject", "restore",
+    "join", "eject", "restore", "forget", "erase all content and settings", "turn off",
 )
 # Whole labels (exact) that commit whatever a dialog or store page is asking: "OK", App Store's "Get".
 CONFIRM_LABELS = {"ok", "yes", "continue", "agree", "i agree", "proceed", "get", "allow once", "always allow"}
@@ -224,6 +402,35 @@ NAV_KEYS = {"up", "down", "left", "right", "pageup", "pagedown", "home", "end", 
             "space", "shift+space"}
 
 
+# Buttons in editors and terminals that run, build or ship code.
+EDITOR_RUN_WORDS = ("run", "debug", "build", "execute", "test", "tests", "archive", "deploy", "commit", "push",
+                    "pull", "sync", "publish", "launch", "start debugging", "build and run", "play", "profile")
+
+
+def readback(text: str, limit: int = 160) -> str:
+    """What BLINK will type, said back: the text in quotes, Return spelled out, long text cut."""
+    enter = (text or "").endswith("\n")
+    body = " (then Return) ".join((text or "").rstrip("\n").split("\n")).strip()
+    if len(body) > limit:
+        body = body[:limit].rstrip() + f"… and {len(body) - limit} more characters"
+    out = f"'{body}'"
+    if enter:
+        out += " and press Return, which may run it"
+    return out
+
+
+def editor_yes(app_name: str, action: str, *, text: str = "", keys: str = "", label: str = "",
+               role: str = "") -> str:
+    """Terminals and code editors: typing, keys and run/build buttons need a yes that says what happens."""
+    if action == "type_text":
+        return f"I'd type {readback(text)} into {app_name}"
+    if action == "press_keys":
+        return f"I'd press {keys} in {app_name}"
+    if action == "click" and _has_word((label or "").lower(), EDITOR_RUN_WORDS):
+        return f"clicking '{label}' in {app_name} may run, build or send code"
+    return ""
+
+
 def is_browser(app_name: str) -> bool:
     return (app_name or "").lower() in BROWSERS
 
@@ -234,13 +441,21 @@ def is_address_bar(label: str) -> bool:
 
 
 def needs_yes(app_name: str, *, label: str = "", role: str = "", keys: str = "",
-              focused_role: str = "", known_label: bool = True, focused_label: str = "") -> str:
+              focused_role: str = "", known_label: bool = True, focused_label: str = "",
+              pane: str = "", section: str = "", value: str = "") -> str:
     """
     Should BLINK get a spoken "yes" before this action? Returns the reason ("" = go ahead).
     Considers the app as well as the label, and asks whenever it can't tell, including in apps it has
-    never seen (SCREEN_CONTROL_APPS=*).
+    never seen (SCREEN_CONTROL_APPS=*). In System Settings, `section` (the sidebar row) and `pane` (the
+    window title) decide: changes in sensitive or unidentified panes ask; moving around never does.
     """
     app = (app_name or "").lower()
+    if is_settings(app_name):
+        verdict = _settings_yes(app_name, label, role, section, pane, value, keys, focused_role, focused_label)
+        if verdict is not None:
+            return verdict
+    elif not keys and wifi_off(label, role, value):
+        return "turning Wi-Fi off would cut me off from my brain"
     safe = SAFE_IN_APP.get(app)
     all_safe = bool(safe and "*" in safe)
     browser = is_browser(app)

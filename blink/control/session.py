@@ -11,7 +11,7 @@ One job = one `claude -p` process (per stretch between spoken yeses), using only
                                                             └─ MacController (blink/control/mac.py)
 
 Everything that matters is enforced here, in Python, whatever the model says:
-  - app list, blocked apps, view-only apps, password fields (controller + safety.Policy)
+  - app list, blocked apps, editors (ask before typing), password fields (controller + safety.Policy)
   - spoken yes before sends / deletes / purchases / account changes and before a new app;
     the job pauses, the agent asks, "yes" re-checks the screen and runs that one step, then the
     same Claude session resumes (`--resume`); the session file is deleted when the job ends
@@ -44,7 +44,8 @@ from typing import Any, Callable
 from blink.config import Settings, settings as default_settings
 from blink.control.mac import ActionResult, parse_keys
 from blink.control.mcp_server import SERVER_NAME, TOOL_NAMES
-from blink.control.safety import Policy, needs_yes
+from blink.control.safety import (Policy, editor_yes, is_editor, is_settings, needs_yes, settings_pane_kind,
+                                  settings_where)
 from blink.control.stop import StopMonitor, Stopped, orb_escape_watch, set_active
 
 log = logging.getLogger("blink.control.session")
@@ -92,6 +93,9 @@ How to work:
   Work in that new tab unless Chad asked about the page he's already on. Never close his tabs or windows.
   Use read_text to read what a page says. To type in a page field, click it first (typing needs a focused
   text field). Don't sign in, accept cookie walls that need an account, or download anything.
+- System Settings: open_app "System Settings", then click the pane's name in the sidebar (or type it in the
+  Search field). Opening a pane is not a change; change only what he asked for.
+- If macOS shows a password or Touch ID prompt, never type into it: Chad finishes that step himself.
 - Do the least needed. Don't change anything he didn't ask for. Finish in as few steps as you can
   (hard limit: {max_actions} steps, {max_seconds} seconds).
 
@@ -112,6 +116,7 @@ class JobResult:
     kind: str                  # done | stopped | confirm | refused | error
     text: str                  # what BLINK says
     question: str = ""
+    private: bool = False      # the question reads back text he asked BLINK to type: keep it out of logs
 
 
 @dataclass
@@ -121,6 +126,8 @@ class PendingStep:
     question: str
     identity: dict
     approve_app: str = ""
+    dialog: bool = False       # paused for a system pop-up: after his yes, re-read instead of re-running
+    private: bool = False      # the question reads back typed text
 
 
 @dataclass
@@ -188,6 +195,8 @@ class ControlJob:
         self._active_since = self.clock()
         self.monitor.start()
         set_active(self.monitor)
+        if step.dialog:
+            return await self._resume_after_dialog(step)
         try:
             changed = await asyncio.to_thread(self._recheck, step)
         except Stopped as e:
@@ -197,8 +206,9 @@ class ControlJob:
             self.monitor.close()
             self.state = "paused"
             self.pending = PendingStep(step.action, step.args, f"Something changed on screen since I asked. "
-                                       f"{step.question}", self._identity_now(step), step.approve_app)
-            return JobResult("confirm", self.pending.question, self.pending.question)
+                                       f"{step.question}", self._identity_now(step), step.approve_app,
+                                       private=step.private)
+            return JobResult("confirm", self.pending.question, self.pending.question, private=step.private)
         self.pending = None
         if step.approve_app:
             self.policy.approve_for_job(step.approve_app)
@@ -210,6 +220,28 @@ class ControlJob:
         self.monitor.close()
         note = (f"Chad said yes. The approved step ({step.action}) ran:\n{result.report()}\n\n"
                 "Continue the task from here.")
+        return await self._run(note, resume=True)
+
+    async def _resume_after_dialog(self, step: PendingStep) -> JobResult:
+        """He dealt with the pop-up: if it's gone, let Claude re-read the screen and carry on (the step that
+        was blocked isn't re-run blindly: the screen may have changed). Still there: ask again."""
+        try:
+            self.monitor.check()
+            owner = await asyncio.to_thread(self.ctrl.sys.system_dialog)
+        except Stopped as e:
+            return await self._finish_stopped(str(e))
+        if owner:
+            self._pause_clock()
+            self.monitor.close()
+            self.state = "paused"
+            self.pending = step
+            q = f"That pop-up from {owner} is still showing, sir. Say yes once it's gone."
+            return JobResult("confirm", q, q)
+        self.pending = None
+        self._pause_clock()
+        self.monitor.close()
+        note = (f"Chad dealt with the system pop-up. The step you tried ({step.action}) did NOT run. Read the "
+                "window again and continue the task from there.")
         return await self._run(note, resume=True)
 
     async def cancel(self, reason: str = "cancelled") -> None:
@@ -266,7 +298,7 @@ class ControlJob:
         if self.end_reason:
             return await self._finish_stopped(self.end_reason)
         if self.state == "paused" and self.pending is not None:
-            return JobResult("confirm", self.pending.question, self.pending.question)
+            return JobResult("confirm", self.pending.question, self.pending.question, private=self.pending.private)
         await self._finish()
         if not ok:
             return JobResult("error", f"Claude Code couldn't run that job, sir. {text}".strip())
@@ -413,9 +445,14 @@ class ControlJob:
         except Stopped as e:
             return _err(f"Stopped: {e}. Do nothing else.")
         if question:
-            self._pause(PendingStep(action, args, question, identity))
+            self._pause(PendingStep(action, args, question, identity, private=(action == "type_text")))
             return _err("PAUSED: this step needs Chad's spoken yes first. Do nothing else; reply with exactly PAUSED.")
         result = await self._execute(action, args)
+        if result.dialog:
+            q = result.dialog[0].upper() + result.dialog[1:] + "."
+            self._pause(PendingStep(action, args, q, {}, dialog=True))
+            return _err("PAUSED: a system pop-up is in the way and Chad must handle it. Do nothing else; reply with "
+                        "exactly PAUSED.")
         if result.needs_approval:
             app = result.needs_approval
             q = f"{app} isn't on my list of apps to control. Shall I use it for this job, sir?"
@@ -469,37 +506,65 @@ class ControlJob:
         app = c.sys.focused_app()
         app_name = app.name if app else "that app"
         reason = ""
+        # System Settings: the sidebar section and the pane (window title) decide what's sensitive.
+        settings = app is not None and is_settings(app.name, app.bundle_id or "")
+        section, pane = self._settings_place(app) if settings else ("", "")
+        editor = app is not None and is_editor(app.name, app.bundle_id or "") and action not in ("open_app", "open_url")
         if action in ("click", "double_click"):
             el = self._element(args.get("element"))
             if el is not None:
-                reason = needs_yes(app_name, label=el.label, role=el.role, known_label=bool(el.label))
+                if editor:
+                    reason = editor_yes(app_name, "click", label=el.label, role=el.role)
+                reason = reason or needs_yes(app_name, label=el.label, role=el.role, known_label=bool(el.label),
+                                             pane=pane, section=section, value=el.value)
             elif args.get("x") is not None and args.get("y") is not None:
                 point, err = c._screen_point(args.get("x"), args.get("y"), args.get("display"))
                 target = c.sys.app_at(*point) if point else None
                 if target is not None:
-                    reason = needs_yes(target.name, role="AXButton", known_label=False)
+                    if is_settings(target.name, target.bundle_id or "") and not settings:
+                        section, pane = self._settings_place(target)
+                    reason = needs_yes(target.name, role="AXButton", known_label=False, pane=pane, section=section)
         elif action == "press_keys":
+            if editor:
+                reason = editor_yes(app_name, "press_keys", keys=str(args.get("keys", "")))
             role, flabel = self._focused(app)
             try:
                 combos = parse_keys(str(args.get("keys", "")))
             except ValueError:
                 combos = []
             for combo in combos:
-                reason = needs_yes(app_name, keys=str(combo), focused_role=role, focused_label=flabel)
                 if reason:
                     break
+                reason = needs_yes(app_name, keys=str(combo), focused_role=role, focused_label=flabel,
+                                   pane=pane, section=section)
         elif action == "open_url":
             from blink.control.safety import INSTALLER_RE
             if INSTALLER_RE.search(str(args.get("url", "")).split("?")[0]):
                 reason = "that address looks like a download that may install something"
-        elif action == "type_text" and "\n" in str(args.get("text", "")):
+        elif action == "type_text":
+            text = str(args.get("text", ""))
             el = self._element(args.get("element"))
             role, flabel = (el.role, el.label) if el else self._focused(app)
-            reason = needs_yes(app_name, keys="return", focused_role=role, focused_label=flabel)
+            if editor:
+                reason = editor_yes(app_name, "type_text", text=text)
+            elif settings and not (role == "AXSearchField" or "search" in flabel.lower()) \
+                    and settings_pane_kind(section, pane) != "ordinary":
+                where = settings_where(section, pane) or "a pane I can't identify"
+                reason = f"typing into '{flabel or role or 'that field'}' would change a setting in {where}"
+            if not reason and "\n" in text:
+                reason = needs_yes(app_name, keys="return", focused_role=role, focused_label=flabel,
+                                   pane=pane, section=section)
         if not reason:
             return "", {}, ""
         question = reason[0].upper() + reason[1:] + ". Shall I go ahead, sir?"
         return question, self._identity_for(action, args), ""
+
+    def _settings_place(self, app) -> tuple[str, str]:
+        from blink.control.mac import settings_place
+        try:
+            return settings_place(self.ctrl.sys, app)
+        except Exception:
+            return "", ""
 
     def _element(self, index: Any):
         snap = self.ctrl.snapshot
@@ -577,7 +642,8 @@ class ControlJob:
         if self.monitor is not None:
             self.monitor.close()
         set_active(None)
-        log.info("screen control paused for a yes: %s", step.question)
+        log.info("screen control paused for a yes: %s",
+                 f"(type_text, {len(str(step.args.get('text', '')))} characters)" if step.private else step.question)
 
     # ------------------------------------------------------------------ limits & bookkeeping
     def _active_elapsed(self) -> float:

@@ -24,7 +24,7 @@ DESCRIPTION = (
 def _result(r) -> dict:
     if r.kind == "confirm":
         return {"confirm": {"question": r.question, "tool": "operate_mac_resume", "args": {},
-                            "cancel_tool": "operate_mac_cancel"}}
+                            "cancel_tool": "operate_mac_cancel", "private": bool(getattr(r, "private", False))}}
     if r.kind == "done":
         return {"done": r.text, "spoken": r.text}
     if r.kind in ("stopped", "refused"):

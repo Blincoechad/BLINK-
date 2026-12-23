@@ -67,7 +67,7 @@ def app(name, bundle="", pid=100):
 
 
 @pytest.mark.parametrize("a", [app("1Password 8", "com.1password.1password"), app("Keychain Access"),
-                               app("System Settings", "com.apple.systempreferences"), app("Bitwarden"),
+                               app("Passwords", "com.apple.Passwords"), app("Bitwarden"),
                                app("Robinhood"), app("Chase Mobile"), app("Electron", "com.github.Electron"),
                                app("Python", pid=__import__("os").getpid())])
 def test_blocked_apps(a):
@@ -76,14 +76,15 @@ def test_blocked_apps(a):
 
 def test_banking_page_in_an_allowed_browser_is_blocked():
     p = Policy(["Safari"])
-    assert p.classify(app("Safari"), "Chase Online - Sign in").kind == "blocked"
+    # No readable address: a blocked domain in the title still blocks (writes need an address anyway).
+    assert p.classify(app("Safari"), "Sign in - chase.com").kind == "blocked"
     assert p.classify(app("Safari"), "Weather - Lakeland").kind == "allowed"
 
 
-def test_view_only_needs_approval_and_job_approval():
-    p = Policy(["Calculator", "TextEdit", "Calendar", "Notes"])
-    assert p.classify(app("Code", "com.microsoft.VSCode")).kind == "view_only"
-    assert p.classify(app("Terminal", "com.apple.Terminal")).kind == "view_only"
+def test_editors_needs_approval_and_job_approval():
+    p = Policy(["Calculator", "TextEdit", "Calendar", "Notes", "Code", "Terminal"])
+    assert p.classify(app("Code", "com.microsoft.VSCode")).kind == "editor"
+    assert p.classify(app("Terminal", "com.apple.Terminal")).kind == "editor"
     assert p.classify(app("Calculator")).kind == "allowed"
     assert p.classify(app("Barcode Scanner")).kind == "needs_approval"    # whole words: "code" isn't in it
     assert p.classify(app("Safari")).kind == "needs_approval"
@@ -200,6 +201,7 @@ class FakeSystem(FakeBackend):
 
     def open_app(self, name):
         self.events.append(("open", name))
+        self.app = AppInfo(self.app.pid + 100 if self.app else 50, name)   # macOS brings it to the front
         return True
 
     def screenshot(self, display, out_dir, max_px=1600):
@@ -253,7 +255,7 @@ def test_refuses_to_type_into_a_password_field():
 
 def test_refuses_a_blocked_app():
     for blocked in (AppInfo(9, "1Password 8", "com.1password.1password"),
-                    AppInfo(9, "System Settings", "com.apple.systempreferences"),
+                    AppInfo(9, "Passwords", "com.apple.Passwords"),
                     AppInfo(9, "Keychain Access", "com.apple.keychainaccess")):
         s = FakeSystem(form_window(), blocked)
         c = controller(s, allowed=("Calculator", blocked.name))
@@ -307,11 +309,12 @@ def test_press_prefers_accessibility_over_the_mouse():
     assert "App: Calculator" in r.report()
 
 
-def test_view_only_and_needs_approval_and_locked():
+def test_editor_and_needs_approval_and_locked():
     s = FakeSystem(form_window(), AppInfo(5, "Code", "com.microsoft.VSCode"))
-    c = controller(s)
+    c = controller(s, allowed=("Calculator", "TextEdit", "Code"))
     assert c.read().ok
-    assert "view-only" in c.click(element=1).text
+    assert c.scroll("down", 2, element=1).ok           # editors: reading, scrolling, ordinary clicks are fine
+    s.events.clear()
     s.app = AppInfo(6, "Safari", "com.apple.Safari")
     r = c.click(element=1)
     assert not r.ok and r.needs_approval == "Safari"
@@ -582,10 +585,10 @@ def test_label_mismatch_is_refused():
 @pytest.mark.parametrize("app,kind", [
     (AppInfo(1, "Preview", "com.apple.Preview"), "allowed"),
     (AppInfo(2, "Weather", "com.apple.weather"), "allowed"),
-    (AppInfo(3, "Terminal", "com.apple.Terminal"), "view_only"),          # view-only still wins over *
-    (AppInfo(4, "Visual Studio Code", "com.microsoft.VSCode"), "view_only"),
+    (AppInfo(3, "Terminal", "com.apple.Terminal"), "editor"),             # editors: ask before typing
+    (AppInfo(4, "Visual Studio Code", "com.microsoft.VSCode"), "editor"),
     (AppInfo(5, "1Password", "com.1password.1password"), "blocked"),       # blocked still wins over *
-    (AppInfo(6, "System Settings", "com.apple.systempreferences"), "blocked"),
+    (AppInfo(6, "Passwords", "com.apple.Passwords"), "blocked"),
     (AppInfo(7, "Keychain Access", "com.apple.keychainaccess"), "blocked"),
     (AppInfo(8, "Robinhood", "com.robinhood"), "blocked"),
 ])
@@ -596,7 +599,7 @@ def test_star_means_any_app_but_blocked_and_view_only_come_first(app, kind):
 def test_star_still_blocks_own_process_and_bank_pages():
     p = Policy(["*"], own_pids={99})
     assert p.classify(AppInfo(99, "Python")).kind == "blocked"
-    assert p.classify(AppInfo(1, "Preview"), "Chase statement").kind == "blocked"
+    assert p.classify(AppInfo(1, "Preview"), "Statement from chase.com").kind == "blocked"
 
 
 def test_without_star_unknown_apps_still_need_approval():

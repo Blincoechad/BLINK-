@@ -132,6 +132,7 @@ class TurnResult:
     first_token_ms: float | None = None
     total_ms: float | None = None
     tools_used: list[str] = field(default_factory=list)
+    redact_reply: bool = False    # the reply read back text to be typed: logs keep only its length
 
 
 Intent = tuple[re.Pattern, Callable[[str], Awaitable[str | None]]]
@@ -436,7 +437,12 @@ class Agent:
         cancel = ask.get("cancel_tool")
         self.pending = PendingAction(call=call, readback=ask["question"], route=route,
                                      cancel_call={"name": cancel, "arguments": ask.get("args", {})} if cancel else None)
-        self.conversation.add_assistant(ask["question"])
+        if ask.get("private"):
+            # The question reads back what BLINK would type: keep it out of logs and away from Groq.
+            self.conversation.add({"role": "assistant", "content": ask["question"], "private": True})
+            result.redact_reply = True
+        else:
+            self.conversation.add_assistant(ask["question"])
         self.bus.emit("confirm_request", {"tool": ask["tool"], "args": {}, "text": ask["question"]})
         result.awaiting_confirmation = True
         trace.mark("confirm_request", tool=ask["tool"])
@@ -504,7 +510,7 @@ class Agent:
 
     def _finish(self, result: TurnResult, started: float, stt_ms: float | None, text: str) -> None:
         result.total_ms = (time.time() - started) * 1000
-        trace.mark("reply", text=result.reply)
+        trace.mark("reply", text=f"[read-back, {len(result.reply)} characters]" if result.redact_reply else result.reply)
         trace.set(provider=result.provider or "local", tools=result.tools_used,
                   awaiting_confirmation=result.awaiting_confirmation)
         if getattr(self, "_own_trace", False):
