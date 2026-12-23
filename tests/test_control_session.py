@@ -360,3 +360,38 @@ def test_fake_outbox_page_cannot_send_anything():
                    "<a ", "<iframe", "<img", "src="):
         assert banned not in page, banned
     assert "<button id=\"send\" type=\"button\">send</button>" in page
+
+
+async def test_stand_down_listener_restarts_after_a_crash(cfg, tracker, monkeypatch, caplog):
+    from blink.audio.pipeline import VoicePipeline
+    from blink.tools.registry import ToolRegistry
+    from tests.test_agent import make_agent
+    agent, _, _ = make_agent(cfg, tracker, ToolRegistry(), [])
+    p = VoicePipeline(agent, mic=False, cfg=cfg)
+    runs = []
+
+    async def flaky(frames=None):
+        runs.append(1)
+        if len(runs) < 3:
+            raise RuntimeError("stt fell over")
+        return True
+    p._watch_stand_down = flaky
+    assert await p._keep_stand_down() is True and len(runs) == 3
+    assert "restarting it" in caplog.text
+
+    async def broken(frames=None):
+        raise RuntimeError("mic gone")
+    p._watch_stand_down = broken
+    assert await p._keep_stand_down() is False
+    assert "keeps crashing" in caplog.text
+
+
+async def test_orb_stop_button_ends_a_job_with_voice_off(monkeypatch):
+    from types import SimpleNamespace
+    from blink.server import UIServer
+    stopped = []
+    monkeypatch.setattr(session, "stop_current", lambda reason: stopped.append(reason) or True)
+    app = SimpleNamespace(voice=None, agent=SimpleNamespace(cancel=lambda: None, pending=None))
+    server = UIServer(app, port=0)
+    await server._command(None, {"type": "stop"})
+    assert stopped == ["you pressed stop"]

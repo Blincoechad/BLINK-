@@ -62,12 +62,30 @@ class VoicePipeline:
         if data.get("active"):
             if self.mic_ok and (self._stand_down_task is None or self._stand_down_task.done()):
                 try:
-                    self._stand_down_task = asyncio.get_running_loop().create_task(self._watch_stand_down())
+                    self._stand_down_task = asyncio.get_running_loop().create_task(self._keep_stand_down())
                 except RuntimeError:
                     pass
         elif self._stand_down_task is not None:
             self._stand_down_task.cancel()
             self._stand_down_task = None
+
+    STAND_DOWN_RESTARTS = 3
+
+    async def _keep_stand_down(self, frames: asyncio.Queue | None = None) -> bool:
+        """Run the listener for the whole job; if it crashes, log it and start it again (a few times)."""
+        for attempt in range(self.STAND_DOWN_RESTARTS + 1):
+            try:
+                return await self._watch_stand_down(frames)
+            except asyncio.CancelledError:
+                return False
+            except Exception as e:
+                if attempt < self.STAND_DOWN_RESTARTS:
+                    log.warning("the 'stand down' listener crashed during a screen job (%s): restarting it", e)
+                    await asyncio.sleep(0.2)
+        log.warning("the 'stand down' listener keeps crashing: saying 'stand down' won't stop this job; "
+                    "moving the mouse, Esc or the orb's stop button still will")
+        bus.emit("alert", {"level": "warn", "text": "Voice 'stand down' is off for this job: move the mouse to stop it."})
+        return False
 
     async def _watch_stand_down(self, frames: asyncio.Queue | None = None) -> bool:
         """Short utterances only, own mic feed (barge-in keeps its own). True if it stopped the job."""

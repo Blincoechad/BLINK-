@@ -133,10 +133,15 @@ class UIServer:
                 self.broadcast({"type": "alert", "level": "warn", "text": "Microphone unavailable — type in the HUD instead."})
         elif t == "mute" and voice:
             voice.set_muted(bool(msg.get("muted")))
-        elif t == "stop" and voice:
-            from blink.control.session import stop_current
-            stop_current("you pressed stop")
-            voice.speaker.stop()
+        elif t == "stop":
+            # Ends a screen job even with voice off (typed-only mode).
+            from blink.control import session as control
+            control.stop_current("you pressed stop")
+            job = control.current()
+            if job is not None and job.state == "paused":
+                asyncio.create_task(control.cancel_current("you pressed stop"))
+            if voice:
+                voice.speaker.stop()
             self.app.agent.cancel()
             self.app.agent.pending = None
             machine.set("idle")
