@@ -2,7 +2,7 @@
 
 ## Automated tests (no mic, speakers, network or real apps needed)
 ```bash
-.venv/bin/python -m pytest -q          # whole suite (~15 s)
+.venv/bin/python -m pytest -q          # whole suite (~1.5 min; most of it is real-time audio)
 .venv/bin/python -m pytest tests/test_agent.py -v
 ```
 
@@ -15,8 +15,13 @@
 | `test_short_term.py` | Trimming with summaries, 10-minute idle reset |
 | `test_speech_text.py` | Sentence chunking for streaming TTS, markdown clean-up |
 | `test_audio.py` | VAD end-of-speech, barge-in echo protection, sentence-queued speaker + stop, TTS fallback |
-| `test_pipeline.py` | One full voice turn with synthetic audio |
-| `test_tools.py` | Every tool's schema, risk levels, AppleScript quoting, Messages iMessage→SMS, ambiguous contacts, `tel://` calls, chat.db reading, project templates, Trash (never `rm`), a real dev-server start/stop |
+| `test_pipeline.py` | One full voice turn with synthetic audio; noise can't answer a yes/no |
+| `test_pause.py` | Unfinished sentences get more time, a yes/no needs ~1 s, stop phrases act at once, timings use the real pause (real-time audio) |
+| `test_local_commands.py` | "Open Safari", "volume 40", "what time is it" with no AI call, and everything that must still go to Claude |
+| `test_model_picker.py` | Which questions may use the quick model (`MODEL_PICKER`, off) |
+| `test_offline.py` | "We're offline, sir." within 2 s, a slow network isn't called offline, private requests get 25 s |
+| `test_orb.py` | Orb frame rate: ~12 a second when idle, full speed otherwise, same motion (needs Node) |
+| `test_tools.py` | Every tool's schema, risk levels, AppleScript quoting, Messages iMessage→SMS, ambiguous contacts, `tel://` calls, chat.db reading, project templates, Trash (never `rm`), a real dev-server start/stop, quitting an app that doesn't answer, coding jobs ask first |
 | `test_memory.py` | SQLite + ChromaDB recall with real local embeddings, de-duplication, forget, keyword fallback |
 | `test_proactive.py` | Calendar 30/10-min alerts, email candidates (private), job status changes, importance filter, quiet hours, hold/resume, briefing |
 | `test_smarthome.py` | Home Assistant lights / plugs / thermostat (fake HA) |
@@ -65,7 +70,8 @@ Start with `./run_blink.sh` unless noted. Tick as you go.
 - [ ] macOS asks for Microphone access the first time → Allow (see PERMISSIONS.md)
 - [ ] Greeting *"BLINK online…"* is spoken at start
 - [ ] Press **⌥ Space**, ask *"what time is it?"* → orb turns to **listening** (rings ripple with your voice), then **thinking**, then **speaking** (core pulses with the voice)
-- [ ] It stops listening ~0.7 s after you finish talking
+- [ ] It stops listening `VAD_SILENCE_MS` after you finish talking (~1 s when it asked for a yes/no)
+- [ ] "Close all the windows except" … pause … "Chrome" → treated as one request
 - [ ] Reply starts within ~2–3 s of you finishing
 - [ ] `.venv/bin/python -m blink.audio.tts --compare` → pick your favourite voice, set `PIPER_VOICE` in `.env`
 
@@ -96,7 +102,7 @@ Start with `./run_blink.sh` unless noted. Tick as you go.
 ### Developer
 - [ ] *"Create a new HTML project called test site"* → folder appears in WebsiteBuild
 - [ ] *"Start the dev server for test site"* → URL spoken; *"stop it"*
-- [ ] *"Have Claude add a contact form to test site"* → BLINK announces when Claude Code finishes
+- [ ] *"Have Claude add a contact form to test site"* → reads the job back; after **"yes"**, BLINK announces when Claude Code finishes
 - [ ] *"Delete the test site folder"* → read-back → yes → it's in the Trash
 
 ### Screen control (voice)

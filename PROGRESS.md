@@ -95,6 +95,22 @@ limits, stopping.
 - Found and fixed: screen-control tests were writing fake usage into the real `blink.db`, using up BLINK's daily
   Claude Code soft limit (185 fake rows removed on 2026-12-23; backup kept in the session scratchpad).
 
+## Faster BLINK (branch `feat/faster-blink`, 2026-12-24)
+Baseline 486 passed, 1 skipped. Each phase is one commit.
+1. **No AI for simple commands** (`blink/local_commands.py`, `LOCAL_COMMANDS=on`): open an app / site / folder, volume,
+   mute, time. Anything uncertain goes to Claude unchanged. Short names ("Chrome", "Word", "Zoom") map to the real app,
+   and a plain "open X" only opens a folder called exactly X.
+2. **No stall after a 10-minute break:** a plain summary at once, the AI's version swapped in later.
+3. **Sounds aren't words:** "(door slams)" is dropped; noise while a yes/no waits means one more listen, not "cancelled".
+4. **Pause:** a sentence ending in "and", "except", a comma... gets up to 2 s more (twice at most) and is joined up; a
+   yes/no uses `VAD_CONFIRM_SILENCE_MS=1000`.
+5. **Model picker** (`MODEL_PICKER=off`): measured Haiku 1.42 s vs Sonnet 1.89 s to the first word (15 calls each), but 0 of
+   78 logged requests would have qualified, so it stays off. `turns.jsonl` now records tier and model.
+6. **Backup:** Groq limit 8000 tokens a minute, 10 s for Claude's first word (25 s when nobody can take over, e.g. private
+   data), "We're offline, sir." in about 1.3 s (`blink/net.py`).
+7. **Smaller fixes:** unsaved-work check 1 s instead of 3 (no answer = ask first); `dev_build` needs a yes; idle orb ~12
+   frames a second; `whisper-server` restarts itself.
+
 ## Needs Chad to verify
 Full checklist: `docs/TESTING.md` → "Manual checklist". The main items:
 1. **Permissions** (docs/PERMISSIONS.md, docs/LAUNCH_AT_LOGIN.md): BLINK runs from the LaunchAgent, so grant them to **Python.app** (path in LAUNCH_AT_LOGIN.md), not Terminal. Microphone ✅. Still to do: Accessibility, iCloud Drive (answer the prompt), Automation (Messages / Contacts / System Events / Finder, asked on first use), Full Disk Access (reading texts), Screen Recording (screenshots).

@@ -55,14 +55,14 @@ That's it once setup is done (below). The orb appears bottom-right; BLINK greets
 - *"Open Visual Studio Code."* · *"Snap Safari to the right."* · *"Volume 30."* · *"Take a screenshot."* · *"Lock the screen."*
 - *"On my screen, what does this error mean?"* · *"What am I looking at?"* · *"Summarise the article on my left monitor."* — BLINK captures every monitor right then and answers (Claude Code, ~6 s).
 - *"Create a Vite project called portfolio."* · *"Start the dev server for portfolio."* · *"Git status on JobFisher."* · *"Commit it with the message 'fix nav'."*
-- *"Have Claude add a dark-mode toggle to portfolio."* (runs in the background; BLINK tells you when it's done)
+- *"Have Claude add a dark-mode toggle to portfolio."* (BLINK reads the job back first; after your yes it runs in the background and BLINK tells you when it's done)
 - *"Remember that my mom's birthday is March 3rd."* · *"What do you know about me?"* · *"Forget my coffee order."*
 - *"What's Bitcoin at?"* · *"Apple stock?"* · *"Tech headlines."* · *"Search for Vite environment variables."* · *"Summarise this page: …"*
 - *"How much quota do I have left?"* · *"What have I spent?"*
 - *"Good morning, Blink"* / *"Brief me."* · *"Hold my alerts."* · *"Resume alerts."*
 - *"Turn the desk lamp to 40 percent."* (with Home Assistant)
 
-Risky actions — texts, emails, calls, calendar events, deleting, git commit/push, quitting an app with unsaved work, sleep/restart — are **read back first**: *"Texting Mom: 'On my way.' Shall I send it, sir?"* Only a clear **yes / confirmed / do it / send it** runs it; anything else cancels. Every action is logged to `blink/logs/actions.log`.
+Risky actions — texts, emails, calls, calendar events, deleting, git commit/push, coding jobs, quitting an app with unsaved work, sleep/restart — are **read back first**: *"Texting Mom: 'On my way.' Shall I send it, sir?"* Only a clear **yes / confirmed / do it / send it** runs it; anything else cancels. Every action is logged to `blink/logs/actions.log`.
 
 ---
 
