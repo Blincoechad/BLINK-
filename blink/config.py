@@ -157,6 +157,10 @@ class Settings:
     github_user: str = field(default_factory=lambda: _str("GITHUB_USER", "Blincoechad"))
     google_credentials_path: Path = field(default_factory=lambda: _path("GOOGLE_CREDENTIALS_PATH", "blink/secrets/credentials.json"))
     google_token_path: Path = field(default_factory=lambda: _path("GOOGLE_TOKEN_PATH", "blink/secrets/google_token.json"))
+    google_gmail: bool = field(default_factory=lambda: _str("GOOGLE_GMAIL", "off").lower() in ("1", "on", "true", "yes"))
+    # Which calendar events are his work shifts: by calendar name, by words in the title, or both.
+    work_calendars: list[str] = field(default_factory=lambda: _list("BLINK_WORK_CALENDARS"))
+    work_titles: list[str] = field(default_factory=lambda: _list("BLINK_WORK_TITLES"))
     ha_url: str = field(default_factory=lambda: _str("HA_URL").rstrip("/"))
     ha_token: str = field(default_factory=lambda: _str("HA_TOKEN"))
     jobfisher_api_url: str = field(default_factory=lambda: _str("JOBFISHER_API_URL").rstrip("/"))
@@ -207,7 +211,7 @@ class Settings:
 
     @property
     def has_google(self) -> bool:
-        return self.google_credentials_path.exists() or self.google_token_path.exists()
+        return self.google_token_path.exists()
 
     @property
     def has_home_assistant(self) -> bool:
@@ -221,7 +225,7 @@ class Settings:
         if not self.has_claude_code:
             missing.append("Claude Code CLI not found — heavy tasks unavailable")
         if not self.has_google:
-            missing.append("Google credentials — Gmail and Calendar are off")
+            missing.append("Google sign-in — Calendar is off")
         if not self.github_token:
             missing.append("GitHub token — GitHub tools are off")
         if not self.has_home_assistant:

@@ -12,8 +12,8 @@ claude-first routing (BLINK_BRAIN=claude_first):
   - if it fails, times out or hits its limit -> Groq (free), except private turns, which
     never go to Groq -> the paid API only if a key is set AND the budget is > 0
 
-Privacy: tool results marked private (email bodies, texts, contacts, memories) are never
-sent to Groq. If a private tool result appears mid-turn the agent re-routes to "private",
+Privacy: tool results marked private (email bodies, texts, contacts, memories, calendar) are never
+sent to Groq. Calendar questions are private turns from the start (is_calendar). If a private tool result appears mid-turn the agent re-routes to "private",
 and when older private results sit in history we redact them for Groq.
 
 The router yields the providers' BrainEvents plus one extra kind:
@@ -55,6 +55,22 @@ COMPLEX_PATTERNS = re.compile(
     re.I,
 )
 
+_DAY = (r"(?:today|tonight|tomorrow|(?:this|next) (?:week|month|morning|afternoon|evening)|(?:the |this |next )?weekend|"
+        r"(?:mon|tues|wednes|thurs|fri|satur|sun)days?)")
+# Questions about his schedule, and requests to add to it.
+CALENDAR_PATTERNS = re.compile(
+    r"\b(?:calendars?|agenda|appointments?|days? off|(?:my|any|next|the|a|work) shifts?|shifts (?:do|this|next|are))\b|"
+    r"\bmy (?:\w+ )?(?:schedule|meetings?|events?|day|week|weekend)\b|\b(?:any|next|upcoming) (?:\w+ )?(?:meetings?|events?)\b|"
+    r"(?<!how )\b(?:do|did|will|should) i (?:have to |need to |got to )?(?:work|go in|be at work)\b(?! (?:out|with|around|this|it)\b)|"
+    r"\b(?:am|was) i (?:\w+ )?(?:working|free|busy|off|scheduled|booked)\b|\bi(?:'m| am) (?:working|scheduled)\b|"
+    r"\bwork (?:schedule|" + _DAY + r")\b|\b(?:next|when) (?:do |am )?i (?:next )?work\b|"
+    r"\b(?:what do i have|what have i got|what am i doing|what i have|do i have (?:any\w*|something|plans|class|work))\b|"
+    r"\bwhat(?:'?s| is) (?:on|happening|planned|coming up)\b.{0,20}\b" + _DAY + r"\b|"
+    r"\b(?:add|put|schedule|book|pencil in|create)\b.{2,}\b(?:" + _DAY + r"|at \d|\d ?[ap]\.?m|at noon|"
+    r"(?:january|february|march|april|may|june|july|august|september|october|november|december) \d)",
+    re.I,
+)
+
 ROUTES = ("fast", "private", "dev", "complex")
 
 # After a provider fails, skip it for this long while another one can answer, so a stalled brain
@@ -63,11 +79,21 @@ FAIL_COOLDOWN_S = 60
 QUOTA_COOLDOWN_S = 300
 
 
+# "Switch Calendar to week view", "open my calendar": the app on his screen, not a question about his schedule.
+_CALENDAR_APP = re.compile(r"\b(?:open|launch|switch|close|quit|focus|show me)\b(?: \w+){0,2} calendar\b(?! (?:for|on))"
+                           r"(?!.*\b(?:what|when|do i|am i|tell me|add)\b)", re.I)
+
+
+def is_calendar(text: str) -> bool:
+    t = (text or "").replace("\u2019", "'")
+    return bool(CALENDAR_PATTERNS.search(t)) and not _CALENDAR_APP.search(t)
+
+
 def classify(text: str) -> str:
     """Decide what kind of turn this is from the user's words."""
     if DEV_PATTERNS.search(text):
         return "dev"
-    if PRIVATE_PATTERNS.search(text):
+    if PRIVATE_PATTERNS.search(text) or is_calendar(text):
         return "private"
     if COMPLEX_PATTERNS.search(text) or len(text) > 400:
         return "complex"
@@ -75,11 +101,13 @@ def classify(text: str) -> str:
 
 
 def redact_private(messages: list[dict]) -> list[dict]:
-    """Replace private tool results so they never reach a non-private provider."""
+    """Replace private messages (and what private tools were asked) so they never reach a non-private provider."""
     out = []
     for m in messages:
         if m.get("private"):
             m = {**m, "content": "[private content withheld from this model]"}
+            if m.get("tool_calls"):
+                m["tool_calls"] = [{**tc, "function": {**tc["function"], "arguments": {}}} for tc in m["tool_calls"]]
         out.append(m)
     return out
 
@@ -132,7 +160,9 @@ class BrainRouter:
 
     # ------------------------------------------------------------------ stream
     async def stream(self, system: str, messages: list[dict], tools: list[dict] | None = None,
-                     route: str = "fast", fast_model: bool = False) -> AsyncIterator[BrainEvent]:
+                     route: str = "fast", fast_model: bool = False,
+                     public_system: str | None = None) -> AsyncIterator[BrainEvent]:
+        """public_system: what Groq gets instead of `system`, when that holds something private."""
         tried: list[str] = []
         last_error: Exception | None = None
         candidates = [n for n in self.order(route) if self.providers[n].available()]
@@ -148,10 +178,11 @@ class BrainRouter:
             tried.append(name)
             self.current_provider = name
             msgs = messages if name != "groq" else redact_private(messages)
+            prompt = public_system if name == "groq" and public_system is not None else system
             yielded_text = False
             try:
                 last = name == candidates[-1] and getattr(provider, "can_be_patient", False)
-                async for ev in provider.stream(system, msgs, tools, fast=fast_model, **({"patient": True} if last else {})):
+                async for ev in provider.stream(prompt, msgs, tools, fast=fast_model, **({"patient": True} if last else {})):
                     if ev.type == "text":
                         yielded_text = True
                     yield ev

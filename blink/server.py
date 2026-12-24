@@ -92,8 +92,8 @@ class UIServer:
             next_event = (upcoming or [None])[0]
         unread = None
         try:
-            from blink.tools.google import google_ready, list_unread_sync
-            if google_ready():
+            from blink.tools.google import gmail_ready, list_unread_sync
+            if gmail_ready():
                 unread = len(await asyncio.to_thread(list_unread_sync, 25, True))
         except Exception as e:
             log.debug("unread count failed: %s", e)
@@ -103,6 +103,7 @@ class UIServer:
             "state": machine.state.value, "muted": machine.muted,
             "user": settings.user_name, "location": settings.location,
             "weather": weather, "next_event": next_event, "events_today": events,
+            "calendar_problem": getattr(ctx, "calendar_problem", ""),
             "unread_important": unread,
             "cost": a.tracker.summary(),
             "brains": a.agent.router.status(), "brain_mode": settings.brain,

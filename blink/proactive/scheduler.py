@@ -4,7 +4,7 @@ Proactive scheduler (APScheduler on BLINK's asyncio loop).
 Every candidate alert from the monitors goes through:
   1. de-duplication (never the same alert twice),
   2. the importance filter — a cheap LLM yes/no: "is this worth interrupting Chad for?"
-     (email goes to a private brain, never Groq),
+     (email and calendar go to a private brain, never Groq),
   3. quiet hours (default 23:00-07:00) and "Blink, hold my alerts" — held alerts are kept
      and summarised when he says "resume alerts",
 then it flashes the orb and is spoken briefly.
@@ -52,23 +52,16 @@ class ProactiveScheduler:
         self.email = EmailMonitor(self._unread)
         self.jobs = JobMonitor(self._job_updates)
         self._email_primed = False
+        self._told_expired = False
 
     # ------------------------------------------------------------------ data sources
-    @staticmethod
-    def _google():
-        try:
-            from blink.tools import google
-            return google if google.google_ready() else None
-        except ImportError:
-            return None
-
     async def _events_between(self, start, end):
-        g = self._google()
-        return await asyncio.to_thread(g.events_between, start, end) if g else []
+        from blink.tools import google
+        return await google.feed.upcoming(start, end) if google.calendar_ready() else []
 
     async def _unread(self):
-        g = self._google()
-        return await asyncio.to_thread(g.list_unread_sync, 10, False) if g else []
+        from blink.tools import google
+        return await asyncio.to_thread(google.list_unread_sync, 10, False) if google.gmail_ready() else []
 
     async def _job_updates(self):
         from blink.tools.my_apps import jobfisher
@@ -80,6 +73,8 @@ class ProactiveScheduler:
         from apscheduler.triggers.cron import CronTrigger
         s = AsyncIOScheduler(timezone=self.tz, job_defaults={"misfire_grace_time": 120, "coalesce": True})
         s.add_job(self.check_calendar, "interval", minutes=2, id="calendar", next_run_time=datetime.now(self.tz))
+        s.add_job(self.refresh_calendar, "interval", minutes=5, id="calendar_refresh",
+                  next_run_time=datetime.now(self.tz))
         s.add_job(self.check_email, "interval", minutes=5, id="email", next_run_time=datetime.now(self.tz))
         s.add_job(self.check_jobs, "interval", minutes=15, id="jobs")
         hh, mm = (settings.briefing_time.split(":") + ["0"])[:2]
@@ -95,6 +90,17 @@ class ProactiveScheduler:
             self.scheduler.shutdown(wait=False)
 
     # ------------------------------------------------------------------ monitors
+    async def refresh_calendar(self) -> None:
+        """Keeps the calendar in memory current. An expired sign-in is said aloud once: alerts depend on it."""
+        from blink.tools import google
+        if not google.calendar_ready():
+            return
+        await google.feed.refresh()
+        expired = google.feed.problem is not None and google.feed.problem.kind == "expired"
+        if expired and not self._told_expired:
+            await self.deliver(google.feed.problem.spoken, kind="calendar")
+        self._told_expired = expired
+
     async def check_calendar(self) -> None:
         await self._run(self.calendar.check)
 

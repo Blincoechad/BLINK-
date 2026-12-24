@@ -97,7 +97,7 @@ class Blink:
         a.add_intent(r"\b(how much|what'?s( my)?|check( my)?) (free )?quota\b|\bquota (do i have )?left\b|\bhow much quota\b", quota)
         a.add_intent(r"\bwhat (have i|did i|have we) spent\b|\bhow much (have i|did i) spen[dt]\b|\bspending so far\b", spend)
         a.add_intent(r"\bhold (my|all|the) alerts\b|\b(pause|mute) (my )?alerts\b|\bno (more )?alerts\b", hold)
-        a.add_intent(r"\b(resume|unhold|restore|turn on) (my )?alerts\b", resume)
+        a.add_intent(r"\b(resume|unhold|restore|turn on) (my )?alerts\b", resume, private=True)     # reads out held calendar alerts
         a.add_intent(r"\b(show|open|bring up) (me )?the hud\b", show_hud)
         a.add_intent(r"\b(hide|close) the hud\b", hide_hud)
         a.add_intent(r"^\W*(blink\W*)?mute (the )?(mic|microphone)\W*$", mute)
@@ -105,9 +105,9 @@ class Blink:
     def _wire_optional_parts(self) -> None:
         """Attach later-phase features when their modules are present."""
         try:
-            from blink.tools.google import calendar_today_for_context, google_ready
-            if google_ready():
-                self.agent.context.set_calendar_source(calendar_today_for_context)
+            from blink.tools.google import calendar_ready, feed
+            if calendar_ready():
+                self.agent.context.set_calendar_source(feed.today, feed.brief)
         except ImportError:
             pass
         try:

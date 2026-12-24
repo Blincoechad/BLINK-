@@ -96,7 +96,7 @@
     setState(s.state || 'idle');
     setMuted(!!s.muted);
     renderWeather(s.weather, s.location);
-    renderEvents(s.next_event, s.events_today);
+    renderEvents(s.next_event, s.events_today, s.calendar_problem);
     $('m-unread').textContent = s.unread_important === null || s.unread_important === undefined ? '—' : s.unread_important;
     renderQuota(s.cost);
     renderSystems(s);
@@ -122,10 +122,10 @@
     }));
   }
 
-  function renderEvents(next, today) {
+  function renderEvents(next, today, problem) {
     if (today === null || today === undefined) {
-      $('e-next').textContent = 'Calendar not connected';
-      $('e-when').textContent = 'Add Google credentials to enable';
+      $('e-next').textContent = problem ? "Calendar couldn't be read" : 'Calendar not connected';
+      $('e-when').textContent = problem || 'Sign in to Google to enable (see README)';
       $('e-today').replaceChildren();
       return;
     }

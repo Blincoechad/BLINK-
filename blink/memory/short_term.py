@@ -29,6 +29,7 @@ class Conversation:
         self.max_chars = max_chars
         self.messages: list[dict] = []
         self.summary: str = ""
+        self.summary_private = False      # it covers private messages: keep it away from Groq
         self.last_activity = time.time()
         self._summary_task: asyncio.Task | None = None      # the better summary being written after a reset
 
@@ -52,6 +53,15 @@ class Conversation:
     def add_tool_result(self, call_id: str, name: str, content: str, private: bool = False) -> None:
         self.add({"role": "tool", "tool_call_id": call_id, "name": name, "content": content, "private": private})
 
+    def seal(self, start: int, include_user: bool = False) -> None:
+        """Mark this turn's messages (from `start` on) private, so later turns keep them away from Groq."""
+        for i in range(max(start, 0), len(self.messages)):
+            if include_user or self.messages[i]["role"] != "user":
+                self.messages[i]["private"] = True
+
+    def _note_private(self, old: list[dict]) -> None:
+        self.summary_private = self.summary_private or any(m.get("private") for m in old)
+
     def history(self) -> list[dict]:
         """Messages to send to the brain (the summary, if any, goes into the system prompt)."""
         return list(self.messages)
@@ -62,6 +72,7 @@ class Conversation:
     def clear(self) -> None:
         self.messages.clear()
         self.summary = ""
+        self.summary_private = False
 
     # ------------------------------------------------------------------ upkeep
     def is_idle(self, now: float | None = None) -> bool:
@@ -73,6 +84,7 @@ class Conversation:
             return False
         old, previous = self.messages, self.summary
         self.messages = []
+        self._note_private(old)
         self.summary = placeholder = self._plain_summary(previous, old)
         if self.summarizer:
             self._summary_task = asyncio.create_task(self._improve_summary(previous, old, placeholder))
@@ -95,6 +107,7 @@ class Conversation:
         if cut <= 0:
             return False
         old, self.messages = self.messages[:cut], self.messages[cut:]
+        self._note_private(old)
         self.summary = await self._summarize(old)
         return True
 

@@ -40,7 +40,8 @@ That's it once setup is done (below). The orb appears bottom-right; BLINK greets
 | `./run_blink.sh --silent` | Don't play audio (testing) |
 | `.venv/bin/python -m blink.main --text` | Text chat in the terminal |
 | `.venv/bin/python -m blink.main --voice` | Voice loop in the terminal, no orb |
-| `.venv/bin/python -m blink.tools.google --auth` | One-time Google sign-in (Gmail + Calendar) |
+| `.venv/bin/python -m blink.tools.google --auth` | One-time Google Calendar sign-in |
+| `.venv/bin/python -m blink.tools.google --check` | Your calendars and next three events |
 | `.venv/bin/python -m blink.audio.tts --compare` | Hear the British voices and pick one |
 | `.venv/bin/python -m blink.audio.stt --benchmark` | Compare whisper tiny.en vs base.en |
 | `.venv/bin/python -m pytest -q` | Run the test suite |
@@ -49,8 +50,8 @@ That's it once setup is done (below). The orb appears bottom-right; BLINK greets
 | `open ui/orb/preview.html` | See every orb state |
 
 ### Things to say
-- *"What's the weather tomorrow?"* · *"What's on my calendar today?"* · *"When's my next event?"*
-- *"Any important emails?"* · *"Read the one from my manager."* · *"Draft a reply saying I'll be there."*
+- *"What's the weather tomorrow?"* · *"What's on my calendar today?"* · *"What's on this week?"* · *"When do I work next?"* · *"Do I work Saturday?"* · *"Add dentist Tuesday at 3."*
+- (with Gmail on) *"Any important emails?"* · *"Read the one from my manager."* · *"Draft a reply saying I'll be there."*
 - *"Text Mom I'm on my way."* · *"Call Dad."* · *"Read my recent texts from Sam."*
 - *"Open Visual Studio Code."* · *"Snap Safari to the right."* · *"Volume 30."* · *"Take a screenshot."* · *"Lock the screen."*
 - *"On my screen, what does this error mean?"* · *"What am I looking at?"* · *"Summarise the article on my left monitor."* — BLINK captures every monitor right then and answers (Claude Code, ~6 s).
@@ -98,16 +99,22 @@ Free limits for `openai/gpt-oss-120b` (Dec 2026; Groq retired the Llama 3.x mode
 ### Claude Code — FREE on your subscription
 Already installed and logged in. BLINK runs `claude -p` with your subscription for private data (email, texts, contacts, memories), developer jobs and complex questions. `CLAUDE_CODE_DAILY_SOFT_LIMIT=150` is BLINK's own cap to protect your plan's limits; the HUD also shows your plan's 5-hour usage as reported by Claude Code.
 
-### Google (Gmail + Calendar) — FREE
+### Google Calendar — FREE
+BLINK reads every calendar that's switched on in Google Calendar (synced work shifts included) and adds events to your main one, after a spoken yes. It can't edit or delete. It never asks for Gmail unless you turn that on.
 1. Open **https://console.cloud.google.com** → project picker → **New Project** → name `BLINK` → Create. No billing needed.
-2. **APIs & Services → Library** → enable **Gmail API**, then **Google Calendar API**.
+2. **APIs & Services → Library** → enable **Google Calendar API**. Nothing else.
 3. **APIs & Services → OAuth consent screen** (Google Auth Platform) → **Get started**: app name `BLINK`, your Gmail as support email, audience **External**, contact email → Create.
-4. **Audience → Test users → Add users** → your Gmail address.
+4. **Audience → Publish app → Confirm.** Left in **Testing**, Google ends the sign-in every 7 days. Publishing only means the sign-in lasts; nobody can see your calendar through it, and no review is needed for your own use.
 5. **Clients → Create client → Desktop app** → name `BLINK Desktop` → Create → **Download JSON**.
-6. Save it as `blink/secrets/credentials.json`.
-7. Run `.venv/bin/python -m blink.tools.google --auth`. A browser opens; choose your account and click **Continue** past "Google hasn't verified this app" (it's your own app). The token goes to `blink/secrets/google_token.json`.
-8. Restart BLINK.
-Note: while the app is in **Testing**, Google expires the sign-in after 7 days. Re-run step 7 when that happens. Or go to **Audience → Publish app** to keep it signed in; you'll keep seeing the unverified-app screen, which is fine for personal use.
+6. Move it to `blink/secrets/credentials.json`.
+7. Run `.venv/bin/python -m blink.tools.google --auth`. In the browser choose your account, click **Advanced → Go to BLINK** past "Google hasn't verified this app" (it's your own app), tick **both** Calendar boxes and continue. The sign-in is saved to `blink/secrets/google_token.json`, readable only by you.
+8. Run `.venv/bin/python -m blink.tools.google --check` to see your calendars and next three events.
+9. Tell BLINK which events are work shifts, in `.env`: `BLINK_WORK_CALENDARS=` (calendar names) and/or `BLINK_WORK_TITLES=` (words in the title). Until then it says it doesn't know rather than guess.
+10. Restart BLINK.
+
+The calendar is refreshed every 5 minutes in the background, so answers don't wait for Google. If the sign-in expires or Google can't be reached, BLINK says so; it never calls your day clear without having read it.
+
+**Gmail (optional, off):** enable the **Gmail API** in step 2's Library, set `GOOGLE_GMAIL=on` in `.env`, then repeat steps 7 and 10.
 
 ### GitHub — FREE
 1. **https://github.com/settings/personal-access-tokens** → **Generate new token** (fine-grained).
@@ -155,7 +162,7 @@ openWakeWord trains a custom model from synthetic speech in a free Google Colab 
 ## Privacy
 - No audio leaves the Mac until the wake word fires. Wake word and speech-to-text are 100% local.
 - The UI WebSocket is bound to `127.0.0.1` only.
-- Email bodies, texts, contacts, clipboard and memories are marked **private**: they go to Claude Code or the paid Anthropic API, **never to Groq**. They are also redacted from history before any Groq call.
+- Calendar events, email bodies, texts, contacts, clipboard and memories are marked **private**: they go to Claude Code or the paid Anthropic API, **never to Groq**. They are also redacted from history before any Groq call.
 - Secrets live in `.env` and `blink/secrets/`, both gitignored.
 - The mic mute (orb menu or HUD) shows a red ring on the orb.
 
@@ -196,7 +203,7 @@ See [docs/LAUNCH_AT_LOGIN.md](docs/LAUNCH_AT_LOGIN.md). The plist is included bu
 | Texts / calls fail | Continuity setup + Automation permission (PERMISSIONS.md). Make sure Messages is signed in. |
 | "Can't read texts" | Full Disk Access for Terminal (PERMISSIONS.md §5). |
 | Window commands fail | Accessibility for Terminal (PERMISSIONS.md §2). |
-| Google stopped working after a week | Testing-mode token expired: re-run `python -m blink.tools.google --auth`, or publish the OAuth app. |
+| "Your Google sign-in has expired" | Re-run `.venv/bin/python -m blink.tools.google --auth`. If it happens every week, publish the app (Google Calendar step 4). |
 | Groq switched off mid-day | Free daily quota reached; BLINK moves to Claude Code automatically; its counter resets at local midnight. |
 | `pip install` fails on bcrypt / onnxruntime | Use Python 3.12 and the pinned `requirements.txt` (Intel-Mac wheels). |
 | Reset everything | Quit BLINK; delete `blink/data/` (usage, memory, alert history). Settings stay in `.env`. |

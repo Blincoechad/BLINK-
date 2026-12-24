@@ -24,14 +24,21 @@ BRIEFING_INTENT = r"\bgood morning\b.*\bblink\b|\bblink\b.*\bgood morning\b|^\W*
 async def gather(app: "Blink") -> dict:
     """Collect every briefing ingredient; each part degrades to None if unavailable."""
     ctx = app.agent.context
-    facts: dict = {"weather": await ctx.fetch_weather(force=True), "events": None, "emails": None, "jobs": None}
-    try:
-        from blink.tools.google import calendar_today_for_context, google_ready, list_unread_sync
-        if google_ready():
-            facts["events"] = await calendar_today_for_context()
-            facts["emails"] = await asyncio.to_thread(list_unread_sync, 10, True)
-    except Exception as e:
-        log.info("briefing: google unavailable: %s", e)
+    facts: dict = {"weather": await ctx.fetch_weather(force=True), "events": None, "calendar_problem": "",
+                   "emails": None, "jobs": None}
+    from blink.tools import google
+    if google.calendar_ready():
+        try:
+            await google.feed.ensure_fresh()
+            facts["events"] = await google.feed.today()
+            facts["calendar_problem"] = google.feed.warning()
+        except Exception as e:
+            facts["calendar_problem"] = str(e) or type(e).__name__
+    if google.gmail_ready():
+        try:
+            facts["emails"] = await asyncio.to_thread(google.list_unread_sync, 10, True)
+        except Exception as e:
+            log.info("briefing: email unavailable: %s", e)
     try:
         from blink.tools.my_apps import jobfisher
         if jobfisher.configured:
@@ -49,8 +56,12 @@ def template_briefing(facts: dict, name: str = "sir") -> str:
         today = (w.get("days") or [{}])[0]
         parts.append(f"It's {w['temp']} degrees and {w['conditions']} in Lakeland, heading for {today.get('high', w['temp'])}"
                      + (f", with a {today['rain_chance']} percent chance of rain." if today.get("rain_chance") else "."))
-    ev = facts.get("events")
-    if ev is None:
+    ev, problem = facts.get("events"), facts.get("calendar_problem")
+    if problem:
+        parts.append(f"I couldn't fully read your calendar: {problem}.")
+    if problem and not ev:
+        pass                                    # never "clear" when it wasn't read
+    elif ev is None:
         parts.append("Your calendar isn't connected yet.")
     elif not ev:
         parts.append("Your calendar is clear today.")
@@ -75,7 +86,7 @@ def template_briefing(facts: dict, name: str = "sir") -> str:
 async def build_briefing(app: "Blink") -> str:
     facts = await gather(app)
     w = SituationalContext.weather_sentence(facts["weather"])
-    cal = SituationalContext.calendar_sentence(facts["events"])
+    cal = SituationalContext.calendar_sentence(facts["events"], facts["calendar_problem"])
     emails = facts["emails"]
     mail = ("Email: not connected." if emails is None else
             f"Important unread emails: {len(emails)}. " + " | ".join(
@@ -91,7 +102,7 @@ async def build_briefing(app: "Blink") -> str:
         f"{w}\n{cal}\n{mail}\n{job}"
     )
     try:
-        text = await app.agent.one_shot(prompt, route="private" if emails else "fast")
+        text = await app.agent.one_shot(prompt, route="private" if emails or facts["events"] else "fast")
         if text and len(text.split()) > 25:
             return text
     except Exception as e:
@@ -102,4 +113,4 @@ async def build_briefing(app: "Blink") -> str:
 def register_briefing_intent(app: "Blink") -> None:
     async def handler(_text: str) -> str:
         return await build_briefing(app)
-    app.agent.add_intent(BRIEFING_INTENT, handler)
+    app.agent.add_intent(BRIEFING_INTENT, handler, private=True)

@@ -83,10 +83,10 @@ class CalendarMonitor:
                 if before - tol <= mins <= before + tol:
                     where = f" at {e['location']}" if e.get("location") else ""
                     out.append(Candidate(
-                        kind="calendar", key=f"cal:{e.get('id', e['summary'])}:{start.isoformat()}:{before}",
+                        kind="calendar", key=f"cal:{e['summary']}:{start.isoformat()}:{before}",
                         speech=f"Sir, {e['summary']} starts in {round(mins)} minutes{where}.",
                         detail=f"Calendar event '{e['summary']}' starts in {round(mins)} minutes{where}.",
-                        always=before == 10, data=e))
+                        private=True, always=before == 10, data=e))
         return out
 
 

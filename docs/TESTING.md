@@ -24,6 +24,7 @@
 | `test_tools.py` | Every tool's schema, risk levels, AppleScript quoting, Messages iMessage→SMS, ambiguous contacts, `tel://` calls, chat.db reading, project templates, Trash (never `rm`), a real dev-server start/stop, quitting an app that doesn't answer, coding jobs ask first |
 | `test_memory.py` | SQLite + ChromaDB recall with real local embeddings, de-duplication, forget, keyword fallback |
 | `test_proactive.py` | Calendar 30/10-min alerts, email candidates (private), job status changes, importance filter, quiet hours, hold/resume, briefing |
+| `test_calendar.py` | Google Calendar on fake data: every switched-on calendar, duplicates, failures said plainly (never "clear"), answers from memory, shift rule, adding only after a yes, events never sent to Groq (prompt, history, summary, alerts, briefing) |
 | `test_smarthome.py` | Home Assistant lights / plugs / thermostat (fake HA) |
 | `test_control_mac.py` | Screen control eyes: accessibility reader (breadth-first, caps, labels, invisible marks) |
 | `test_control_hands.py` | Coordinates on the real 3-display layout, key parsing, blocked / editor / `*` apps, spoken-yes rules (Calculator, Finder, unfamiliar apps), password fields, typing only into real text fields, keyboard focus re-checks, mouse/Esc stop, demo |

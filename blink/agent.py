@@ -25,7 +25,7 @@ from typing import Awaitable, Callable
 from blink import local_commands, trace
 from blink.brain.base import Offline, ProviderUnavailable
 from blink.brain.model_picker import pick_tier
-from blink.brain.router import BrainRouter, classify
+from blink.brain.router import _DAY, BrainRouter, classify, is_calendar
 from blink.config import Settings, settings as default_settings
 from blink.context import SituationalContext
 from blink.cost.tracker import CostTracker, get_tracker
@@ -72,6 +72,10 @@ SCREEN_CONTROL_RE = re.compile(
     re.I,
 )
 
+# "and Saturday?", "what about next week?", "where is it?" straight after a calendar answer.
+FOLLOW_UP_RE = re.compile(r"^\W*(?:and|what about|how about|then|what time|which|who|where|when|is (?:it|that)|are (?:they|those)|"
+                          r"the|also|make|move|at|on|actually|until|for)\b|\b" + _DAY + r"\b", re.I)
+
 NEGATION_RE = re.compile(r"\b(no|not|don'?t|wait|hold on|stop|cancel|never)\b", re.I)
 
 # Keyword -> tool categories. Sending only relevant tools keeps each Groq request small
@@ -82,7 +86,8 @@ CATEGORY_KEYWORDS = {
            r"restart|shortcut|do not disturb|focus mode|url|website|file|folder|finder|running)\b",
     "phone": r"\b(text|texts|message|messages|imessage|sms|call|ring|phone|facetime|contact|number)\b",
     "google": r"\b(e-?mails?|inbox|gmail|unread|reply|draft|calendar|schedule|meeting|event|appointment|tomorrow|today|"
-              r"next|class|shift|agenda|free)\b",
+              r"next|class|shifts?|agenda|free|busy|work|working|day off|week|weekend|add|book|"
+              r"(?:mon|tues|wednes|thurs|fri|satur|sun)day)\b",
     "dev": r"\b(project|scaffold|server|dev server|npm|node|vite|python script|run (the )?script|git|commit|push|status|"
            r"build|code|repo folder|trash|delete)\b",
     "github": r"\b(github|repo|repos|repositories|pull requests?|prs?|issues?|commits?)\b",
@@ -137,7 +142,7 @@ class TurnResult:
     redact_reply: bool = False    # the reply read back text to be typed: logs keep only its length
 
 
-Intent = tuple[re.Pattern, Callable[[str], Awaitable[str | None]]]
+Intent = tuple[re.Pattern, Callable[[str], Awaitable[str | None]], bool]      # bool: the reply is private
 
 
 class Agent:
@@ -162,6 +167,7 @@ class Agent:
         self._last_categories: set[str] = set()
         self._persona_template = self.cfg.persona_path.read_text()
         self._cancelled = False
+        self._calendar_turn = False      # is this turn about his calendar? (never sent to Groq)
         self._was_answering = False      # was this sentence a reply to BLINK's question?
         self.conversation_over = False   # set when he dismisses BLINK; the voice loop stops listening
 
@@ -170,14 +176,15 @@ class Agent:
         return self._tracker or get_tracker()
 
     # ------------------------------------------------------------------ setup
-    def add_intent(self, pattern: str, handler: Callable[[str], Awaitable[str | None]]) -> None:
-        self.intents.append((re.compile(pattern, re.I), handler))
+    def add_intent(self, pattern: str, handler: Callable[[str], Awaitable[str | None]], private: bool = False) -> None:
+        """private: the reply may hold calendar or email details, so it's kept away from Groq afterwards."""
+        self.intents.append((re.compile(pattern, re.I), handler, private))
 
     def persona(self) -> str:
         return self._persona_template.replace("{user_name}", self.cfg.user_name)
 
     async def system_prompt(self, user_text: str) -> str:
-        parts = [self.persona(), await self.context.build()]
+        parts = [self.persona(), await self.context.build(calendar=self._calendar_turn)]
         if self._screen_control_turn(user_text):
             parts.append("# This request\nHe wants something done on his screen. Call operate_mac with his words "
                          "as the goal (add the app or site he means, if it's clear from the conversation), unless "
@@ -190,8 +197,21 @@ class Agent:
             except Exception as e:
                 log.info("memory retrieval failed: %s", e)
         if self.conversation.summary:
-            parts.append("# Earlier in this conversation\n" + self.conversation.summary)
+            parts.append(self._summary_part())
         return "\n\n".join(parts)
+
+    def _summary_part(self) -> str:
+        return "# Earlier in this conversation\n" + self.conversation.summary
+
+    def _public_prompt(self, system: str) -> str:
+        """The system prompt as Groq may see it: without a summary that covers private messages."""
+        if self.conversation.summary and self.conversation.summary_private:
+            return system.removesuffix(self._summary_part()).rstrip()
+        return system
+
+    def _about_calendar(self, text: str) -> bool:
+        """His schedule: by the words, or a short follow-up to a calendar answer."""
+        return is_calendar(text) or (self._calendar_turn and len(text.split()) <= 8 and bool(FOLLOW_UP_RE.search(text)))
 
     def cancel(self) -> None:
         """Called by the voice layer on barge-in: stop generating as soon as possible."""
@@ -256,7 +276,7 @@ class Agent:
             return result
 
         # 3. local intents
-        for pattern, handler in self.intents:
+        for pattern, handler, private in self.intents:
             if pattern.search(text):
                 trace.set(path="local_intent", intent=pattern.pattern[:60])
                 self.state.set(State.THINKING)
@@ -264,6 +284,8 @@ class Agent:
                 if reply:
                     self.conversation.add_user(text)
                     self.conversation.add_assistant(reply)
+                    if private:
+                        self.conversation.seal(len(self.conversation.messages) - 1)
                     splitter = SentenceSplitter()
                     for sentence in splitter.feed(reply) + splitter.flush():
                         await say(sentence)
@@ -283,12 +305,17 @@ class Agent:
 
         # 4-5. the brain
         self.state.set(State.THINKING)
-        route = classify(text)
+        self._calendar_turn = self._about_calendar(text)
+        route = "private" if self._calendar_turn else classify(text)
         trace.set(path="brain", route=route)
         self._was_answering = self._answering()
         self.conversation.add_user(text)
+        turn_start = len(self.conversation.messages) - 1
         try:
-            await self._run_brain(text, route, say, result, started)
+            try:
+                await self._run_brain(text, route, say, result, started)
+            finally:
+                self._seal_turn(turn_start, result)
         except Offline:
             log.warning("offline: no brain can be reached")
             trace.set(outcome="offline")
@@ -302,6 +329,15 @@ class Agent:
         await self.conversation.maybe_trim()
         self._finish(result, started, stt_ms, text)
         return result
+
+    def _seal_turn(self, start: int, result: TurnResult) -> None:
+        """What a private tool or the calendar told him mustn't reach Groq in a later turn: not the result,
+        not BLINK's own answer, and for the calendar not his words either ("add dentist Tuesday at 3")."""
+        used = [t for t in (self.tools.get(n) for n in result.tools_used) if t is not None]
+        if any(t.name.startswith("calendar_") for t in used):
+            self._calendar_turn = True
+        if self._calendar_turn or any(t.private for t in used):
+            self.conversation.seal(start, include_user=self._calendar_turn)
 
     def _answering(self) -> bool:
         """Was BLINK's last line a question? Then this may be the answer to it."""
@@ -347,10 +383,11 @@ class Agent:
         self._last_categories = cats - CORE_CATEGORIES
         tool_schemas = self.tools_for(cats)
         system = await self.system_prompt(text)
+        public_system = self._public_prompt(system)
 
         order = [p for p in self.router.order(route) if self.router.providers[p].available()]
         trace.mark("brain_start", order=order, tool_count=len(tool_schemas), categories=sorted(cats))
-        if route != "fast" and order and order[0] == "claude_code":
+        if route != "fast" and not self._calendar_turn and order and order[0] == "claude_code":
             await say("One moment, sir.")
 
         tier = pick_tier(text, route, extra_tools=bool(select_categories(text) - CORE_CATEGORIES),
@@ -374,7 +411,8 @@ class Agent:
                     await say(sentence)
 
             async for ev in self.router.stream(system, self.conversation.history(), tool_schemas, route=route,
-                                              fast_model=tier == "quick" and _round == 0):
+                                              fast_model=tier == "quick" and _round == 0,
+                                              public_system=public_system):
                 if self._cancelled:
                     break
                 if ev.type == "text":
@@ -457,7 +495,7 @@ class Agent:
                     await self._ask_yes(ask, route, say, result)
                     return
                 self.conversation.add_tool_result(call["id"], call["name"], outcome.content, private=outcome.private)
-                if outcome.private and route == "fast":
+                if outcome.private and (route in ("fast", "complex") or call["name"].startswith("calendar_")):
                     route = "private"   # private data must not go back to Groq
                 if tool and tool.speaks_result and outcome.spoken and call is calls[-1]:
                     # A finished job already says what happened in one line: say it and end the turn.
@@ -595,7 +633,7 @@ class Agent:
         )[-6000:]
         prompt = (f"Previous summary: {previous or 'none'}\n\nNew conversation:\n{transcript}\n\n"
                   "Write a 2-4 sentence summary of what Chad asked and what was done, for BLINK's memory.")
-        has_private = any(m.get("private") for m in messages)
+        has_private = self.conversation.summary_private or any(m.get("private") for m in messages)
         return await self.router.complete("You summarise conversations tersely.",
                                           [{"role": "user", "content": prompt}],
                                           route="private" if has_private else "fast", fast_model=True)
