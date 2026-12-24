@@ -74,6 +74,9 @@ class Settings:
     groq_tpm_limit: int = field(default_factory=lambda: _int("GROQ_TPM_LIMIT", 12000))
     groq_tpd_limit: int = field(default_factory=lambda: _int("GROQ_TPD_LIMIT", 100000))
 
+    # "open Safari", "volume 40", "what time is it" done on the Mac without an AI call (blink/local_commands.py).
+    local_commands: bool = field(default_factory=lambda: _str("LOCAL_COMMANDS", "on").lower() in ("1", "on", "true", "yes"))
+
     claude_code_path: str = field(default_factory=lambda: _str("CLAUDE_CODE_PATH", "claude"))
     claude_code_model: str = field(default_factory=lambda: _str("CLAUDE_CODE_MODEL", "sonnet"))
     claude_code_fast_model: str = field(default_factory=lambda: _str("CLAUDE_CODE_FAST_MODEL", "haiku"))

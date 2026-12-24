@@ -6,7 +6,8 @@ The Agent: one conversational turn, start to finish.
 Steps for each turn:
   1. Kill switch ("Blink, stand down" / "cancel") — stop everything, return to idle.
   2. A pending confirmation? A clear "yes" runs the tool; anything else cancels it.
-  3. Local intents (quota, hold alerts, briefing...) that need no LLM.
+  3. Local intents (quota, hold alerts, briefing...) and simple commands ("open Safari",
+     "volume 40": blink/local_commands.py) that need no LLM.
   4. Build the system prompt: persona + situational context + relevant memories + summary.
   5. Stream the brain's reply, split into sentences, hand each sentence to `speak` while
      the rest is still generating. Run tool calls; `confirm` tools stop and ask first.
@@ -21,7 +22,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
-from blink import trace
+from blink import local_commands, trace
 from blink.brain.base import ProviderUnavailable
 from blink.brain.router import BrainRouter, classify
 from blink.config import Settings, settings as default_settings
@@ -267,6 +268,11 @@ class Agent:
                     self._finish(result, started, stt_ms, text)
                     return result
 
+        # 3a. "open Safari", "volume 40", "what time is it": done here, no brain
+        if self.cfg.local_commands and await self._run_local_command(text, say, result):
+            self._finish(result, started, stt_ms, text)
+            return result
+
         # 3b. "on my screen, ..." -> look at the monitors
         if self.screen_reader and is_screen_question(text) and not self._screen_control_turn(text):
             await self._answer_from_screen(text, say, result)
@@ -287,6 +293,45 @@ class Agent:
         await self.conversation.maybe_trim()
         self._finish(result, started, stt_ms, text)
         return result
+
+    def _answering(self) -> bool:
+        """Was BLINK's last line a question? Then this may be the answer to it."""
+        last = self.conversation.messages[-1] if self.conversation.messages else {}
+        return last.get("role") == "assistant" and str(last.get("content") or "").rstrip().endswith("?")
+
+    async def _run_local_command(self, text: str, say: Speak, result: TurnResult) -> bool:
+        """Do a simple command without the brain. False = not handled, carry on as usual."""
+        cmd = None if self._answering() else local_commands.parse(text)
+        if cmd is None:
+            return False
+        self.state.set(State.THINKING)
+        reply = local_commands.time_reply(self.context.now()) if cmd.kind == "time" else ""
+        for name, args in cmd.tries:
+            tool = self.tools.get(name)
+            if tool is None or not tool.is_available() or await tool.needs_confirmation(args):
+                continue
+            trace.mark("tool_call", tool=name, args=json.dumps(args), local=True)
+            outcome = await self.tools.execute(name, args)
+            line = (cmd.reply or outcome.spoken) if outcome.ok else ""
+            trace.mark("tool_result", tool=name, ok=bool(line))
+            if line:
+                result.tools_used.append(name)
+                reply = line
+                break
+        if not reply:
+            return False
+        trace.set(path="local_command", command=cmd.kind)
+        self.conversation.add_user(text)
+        if result.tools_used:
+            # Remember it as a real tool call, so the brain doesn't learn to say "Opening it" without acting,
+            # and keep the Mac tools at hand for "now make it full screen".
+            call = {"id": f"local_{int(time.time() * 1000)}", "name": name, "arguments": args}
+            self.conversation.add_assistant("", [call])
+            self.conversation.add_tool_result(call["id"], name, outcome.content, private=outcome.private)
+            self._last_categories = {tool.category} - CORE_CATEGORIES
+        self.conversation.add_assistant(reply)
+        await say(reply)
+        return True
 
     async def _run_brain(self, text: str, route: str, say: Speak, result: TurnResult, started: float) -> None:
         cats = select_categories(text, self._last_categories)

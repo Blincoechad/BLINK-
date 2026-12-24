@@ -208,9 +208,12 @@ async def find_matches(name: str, kind: str | None = None, location: str | None 
        "location": {"type": "string",
                     "description": "where he said it is, if he did: desktop, documents, downloads, icloud, home"}},
       required=["name"], category="mac", timeout=30.0)
-async def find_and_open(name: str, kind: str = "any", location: str | None = None):
+async def find_and_open(name: str, kind: str = "any", location: str | None = None, exact: bool = False):
+    """`exact` (not offered to the brain): only a name that matches exactly counts, never "contains"."""
     started = time.time()
     cands = await find_matches(name, kind, location)
+    if exact:
+        cands = [c for c in cands if c.tier == 0]
     query = clean_spoken_name(name)[0]
     if not cands:
         what = {"folder": "folder", "file": "file"}.get((kind or "").lower(), "file or folder")
