@@ -483,7 +483,7 @@ async def test_one_line_at_the_start_and_one_at_the_end(cfg, tracker, monkeypatc
     agent, _, cc = make_agent(cfg, tracker, reg, [tool_turn("operate_mac", {"goal": "switch Calendar to week view"})])
     out = Spoken()
     await agent.handle("switch Calendar to week view", out)
-    assert out[-2:] == ["Working the screen now, sir. Move the mouse to stop me.", "Calendar's on week view."]
+    assert out[-2:] == ["Okay, will do.", "Calendar's on week view."]
 
 
 async def test_ui_broadcast_from_a_worker_thread_reaches_the_loop():
@@ -522,7 +522,7 @@ async def test_operate_mac_takes_an_app_and_says_the_start_line_once(cfg, tracke
     out = Spoken()
     await agent.handle("switch Calendar to week view", out)
     assert goals[0] == "week view (in Calendar)"
-    assert out.count("Working the screen now, sir. Move the mouse to stop me.") == 1
+    assert out.count("Okay, will do.") == 1
 
 
 async def test_orb_returns_to_controlling_when_the_start_line_ends(tmp_path, ccfg):

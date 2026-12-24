@@ -49,7 +49,7 @@ class Tool:
     category: str = "general"
     timeout: float = 30.0
     log_args: Callable[[dict], dict] | None = None   # what logs and traces may record about the arguments
-    start_line: str = ""          # said aloud as the tool starts (slow tools: "Working the screen now")
+    start_line: str = ""          # said aloud as the tool starts (slow tools: "Okay, will do.")
     speaks_result: bool = False   # its result's "spoken" line ends the turn (no extra brain round)
 
     def safe_args(self, args: dict) -> dict:

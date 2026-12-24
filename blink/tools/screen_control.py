@@ -41,7 +41,7 @@ def _enabled() -> bool:
       required=["goal"], category="core", private=True, available=_enabled,
       timeout=settings.screen_control_max_seconds + 90,
       log_args=lambda a: {"goal_len": len(str(a.get("goal", "")))},
-      start_line="Working the screen now, sir. Move the mouse to stop me.", speaks_result=True)
+      start_line="Okay, will do.", speaks_result=True)
 async def operate_mac(goal: str, app: str = ""):
     from blink.control import session
     if app and app.lower() not in goal.lower():
