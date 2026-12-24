@@ -122,6 +122,8 @@ class Settings:
     whisper_cpp_path: str = field(default_factory=lambda: _str("WHISPER_CPP_PATH", "whisper-cli"))
     whisper_threads: int = field(default_factory=lambda: _int("WHISPER_THREADS", 6))
     vad_silence_ms: int = field(default_factory=lambda: _int("VAD_SILENCE_MS", 700))
+    # The same pause while a yes/no is waiting: "yes" needs no thinking time. Never longer than VAD_SILENCE_MS.
+    vad_confirm_silence_ms: int = field(default_factory=lambda: _int("VAD_CONFIRM_SILENCE_MS", 1000))
     vad_aggressiveness: int = field(default_factory=lambda: _int("VAD_AGGRESSIVENESS", 2))
     # Share of "speech" frames still counted as silence at the end of an utterance (room noise). 0 = off.
     vad_noise_tolerance: float = field(default_factory=lambda: _float("VAD_NOISE_TOLERANCE", 0.1))

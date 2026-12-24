@@ -2,8 +2,8 @@
 Voice activity detection (webrtcvad) and utterance recording.
 
 record_utterance() waits for Chad to start talking, then stops after VAD_SILENCE_MS of
-silence (700 ms by default; Chad's .env sets 3000 so pauses don't cut him off) and
-returns the audio as int16 samples.
+silence and returns the audio as int16 samples. (A sentence that sounds unfinished gets a
+little longer: see VoicePipeline._finish_sentence.)
 """
 from __future__ import annotations
 

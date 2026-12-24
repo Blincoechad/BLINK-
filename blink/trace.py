@@ -94,6 +94,14 @@ def mark(stage: str, at: float | None = None, **data: Any) -> None:
         t.mark(stage, at=at, **data)
 
 
+def move(stage: str, at: float) -> None:
+    """Correct when a stage happened (he went on talking, so his speech ended later than first thought)."""
+    t = _current_var.get()
+    for s in t.stages if t is not None else []:
+        if s["stage"] == stage:
+            s["ms"] = round((at - t.started) * 1000)
+
+
 def set(**data: Any) -> None:  # noqa: A001 - mirrors TurnTrace.set
     t = _current_var.get()
     if t is not None:
