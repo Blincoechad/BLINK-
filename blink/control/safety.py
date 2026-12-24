@@ -435,6 +435,42 @@ def is_browser(app_name: str) -> bool:
     return (app_name or "").lower() in BROWSERS
 
 
+# On a browser pop-up, the buttons that only turn it down (whole label): no spoken yes needed.
+DECLINE_LABELS = {"don't allow", "deny", "block", "not now", "cancel", "no", "no thanks", "dismiss"}
+# What a permission pop-up asks for -> how BLINK says it. First match wins.
+_WANTS = (
+    (r"\bcamera and (?:the |your )?microphone\b|\bmicrophone and (?:the |your )?camera\b", "your camera and microphone"),
+    (r"\blocation\b", "your location"), (r"\bcamera\b", "your camera"), (r"\bmicrophone\b", "your microphone"),
+    (r"\bnotifications?\b", "to send you notifications"), (r"\bdownloads?\b", "to download files"),
+    (r"\bclipboard\b", "to read your clipboard"),
+    (r"\b(?:share|record|capture|observe) (?:your |the |this )?screen\b", "to see your screen"),
+)
+
+
+def is_decline(label: str) -> bool:
+    return (label or "").replace("\u2019", "'").strip().lower() in DECLINE_LABELS
+
+
+def popup_question(text: str, page: str, act: str) -> str:
+    """The spoken question before acting on a browser pop-up: which site, what it wants, what BLINK would do."""
+    host = url_host(page).removeprefix("www.")
+    t = " ".join((text or "").split())
+    m = re.search(r"[\"\u201c]((?:[\w-]+\.)+[\w-]+)[\"\u201d]", t)
+    site = m.group(1).lower().removeprefix("www.") if m else host
+    rest = t.replace(m.group(0), " ") if m else t          # "camera.example" isn't a request for the camera
+    wants = ""
+    if re.search(r"\b(?:would like|wants?|allow|use|access)\b", rest, re.I):
+        wants = next((say for pat, say in _WANTS if re.search(pat, rest, re.I)), "")
+    if wants and (host == site or host.endswith("." + site)):
+        said = f"{site} wants {wants}"
+    elif wants:                                            # the pop-up names a site other than the page's own
+        said = f"A pop-up on {host} says {site} wants {wants}"
+    else:
+        said = f"A pop-up on {host} says: {t[:160].rstrip(' .')}" if t else f"There's a pop-up on {host} I can't read"
+    end = "" if said.endswith(("?", "!")) else "."
+    return f"{said}{end} Shall I {act}, sir?"
+
+
 def is_address_bar(label: str) -> bool:
     t = (label or "").lower()
     return "address" in t or "web_browser_address" in t or t in ("url", "location", "smart search field")

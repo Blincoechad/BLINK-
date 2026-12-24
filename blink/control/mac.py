@@ -45,6 +45,7 @@ SECURE_SUBROLES = {"AXSecureTextField"}
 LOCKED = "The screen is locked, so I won't touch anything. Unlock your Mac and ask again."
 SECURE_INPUT = ("Refused: a password field is active somewhere (macOS Secure Input is on), so I won't type. "
                 "Finish or close that password prompt, then ask again.")
+ANSWER_POPUP = "Please answer the pop-up yourself."
 PASSWORD_FIELD = "Refused: that's a password field. I never type into those; please type it yourself."
 
 ATTRS = ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXPlaceholderValue", "AXHelp",
@@ -118,10 +119,20 @@ class AppInfo:
 
 
 @dataclass
+class Popup:
+    """A browser's sheet or dialog in front of a page (a permission request, "Leave this page?"...)."""
+    ref: Any
+    text: str = ""                 # the words on it
+    owner: Any = None              # the browser window it belongs to; None = can't tell
+    url: str = ""                  # address of the page behind it; "" = can't tell
+
+
+@dataclass
 class WindowSnapshot:
     app: AppInfo | None
     window_title: str = ""
     url: str = ""                  # a browser page's real address (AXURL), when there is one
+    popup: Popup | None = None     # set when this "window" is a browser pop-up over a page
     elements: list[Element] = field(default_factory=list)
     truncated: str = ""            # why the walk stopped early, if it did
     error: str = ""
@@ -234,6 +245,9 @@ def read_window(backend: Backend, app: AppInfo | None = None, limits: Limits | N
                                       e.position[0] if e.position else 0))
     for i, e in enumerate(snap.elements, 1):
         e.index = i
+    snap.popup = browser_popup(backend, app, win)
+    if snap.popup and not snap.url:
+        snap.url = _text(snap.popup.url, 2000)
     snap.seconds = round(clock() - started, 3)
     return snap
 
@@ -302,17 +316,96 @@ def read_text(backend: Backend, app: AppInfo | None = None, max_chars: int = 300
                 size += len(t) + 1
         stack.extend(reversed(backend.children(el)))
     text = " ".join(out)
-    if root is win and app is not None and app.name.lower() in (
+    if root is win and browser_popup(backend, app, win):
+        note = (note + "; " if note else "") + "a pop-up is in front of the page: these are the pop-up's words"
+    elif root is win and app is not None and app.name.lower() in (
             "safari", "google chrome", "chrome", "microsoft edge", "brave browser", "firefox", "arc"):
         note = (note + "; " if note else "") + "the page's content wasn't readable yet: wait a moment and read again"
     return text[:max_chars], note
 
 
 def page_url(backend: Backend, app: AppInfo, max_nodes: int = 400) -> str:
-    """A browser page's real address: AXURL on its web area, else the address bar's value. "" = unknown."""
+    """A browser page's real address: AXURL on its web area, else the address bar's value. "" = unknown.
+    With a pop-up in front, the address of the page behind it."""
+    return page_place(backend, app, max_nodes)[0]
+
+
+def page_place(backend: Backend, app: AppInfo, max_nodes: int = 400) -> tuple[str, Popup | None]:
+    """(the page's address, the pop-up in front of it if there is one), from one look at the front window."""
     win = backend.window(app)
     if win is None:
-        return ""
+        return "", None
+    popup = browser_popup(backend, app, win, max_nodes)
+    if popup is not None:
+        return popup.url, popup
+    return _url_in(backend, win, max_nodes), None
+
+
+DIALOG_SUBROLES = {"AXDialog", "AXSystemDialog"}
+
+
+def _is_popup(a: dict) -> bool:
+    return a.get("AXRole") == "AXSheet" or (
+        a.get("AXRole") == "AXWindow" and (a.get("AXSubrole") in DIALOG_SUBROLES or a.get("AXModal") is True))
+
+
+def browser_popup(backend: Backend, app: AppInfo | None, win: Any, max_nodes: int = 400) -> Popup | None:
+    """
+    Is a browser's front "window" really a pop-up? Safari's permission sheet becomes the focused window
+    and holds no page, so the address comes from the window it belongs to. None = an ordinary window
+    (or a dialog that shows a page of its own, whose own address counts).
+    """
+    from blink.control.safety import is_browser
+    if app is None or not is_browser(app.name) or not _is_popup(backend.attrs(win, ["AXRole", "AXSubrole", "AXModal"])):
+        return None
+    own = _url_in(backend, win, max_nodes, use_bar=False)      # a field called "address" in a pop-up isn't the address bar
+    if own:
+        return None
+    owner = _popup_owner(backend, app, win)
+    return Popup(win, _popup_text(backend, win), owner,
+                 _url_in(backend, owner, max_nodes) if owner is not None else "")
+
+
+def _popup_owner(backend: Backend, app: AppInfo, win: Any) -> Any:
+    """The browser window a pop-up belongs to: its AXParent, then its AXWindow. Failing both, the app's main
+    window, but only when it's the only ordinary window open. Anything less certain is None, never a guess."""
+    same = getattr(backend, "same_element", lambda a, b: a == b)     # macOS hands out a new wrapper per read
+    found = []
+    for attr in ("AXParent", "AXWindow"):
+        el = win
+        for _ in range(4):                       # a sheet can sit on another sheet
+            el = backend.attrs(el, [attr]).get(attr)
+            if el is None:
+                break
+            a = backend.attrs(el, ["AXRole", "AXSubrole", "AXModal"])
+            if a.get("AXRole") == "AXWindow" and not _is_popup(a):
+                found.append(el)
+                break
+    if found:
+        return found[0] if all(same(found[0], w) for w in found) else None     # they disagree: can't tell
+    windows = getattr(backend, "windows", None)
+    main = getattr(backend, "main_window", None)
+    if windows is None or main is None:
+        return None
+    ordinary = [w for w in windows(app) if not _is_popup(backend.attrs(w, ["AXRole", "AXSubrole", "AXModal"]))]
+    main_win = main(app)
+    return main_win if len(ordinary) == 1 and main_win is not None and same(ordinary[0], main_win) else None
+
+
+def _popup_text(backend: Backend, win: Any, max_nodes: int = 200) -> str:
+    queue, seen, out = deque([win]), 0, []
+    while queue and seen < max_nodes:
+        el = queue.popleft()
+        seen += 1
+        a = backend.attrs(el, ["AXRole", "AXValue", "AXTitle"])
+        if a.get("AXRole") in TEXT_ROLES:
+            out.append(_text(a.get("AXValue") or a.get("AXTitle"), 300))
+        queue.extend(backend.children(el))
+    return _text(" ".join(t for t in out if t), 400)
+
+
+def _url_in(backend: Backend, win: Any, max_nodes: int = 400, use_bar: bool = True) -> str:
+    """The address shown inside one window: its web area's, else (use_bar) the address bar's."""
     queue, seen, bar = deque([win]), 0, ""
     while queue and seen < max_nodes:
         el = queue.popleft()
@@ -320,7 +413,7 @@ def page_url(backend: Backend, app: AppInfo, max_nodes: int = 400) -> str:
         a = backend.attrs(el, ["AXRole", "AXURL", "AXIdentifier", "AXDescription", "AXValue"])
         if a.get("AXRole") == "AXWebArea" and a.get("AXURL"):
             return str(a["AXURL"])
-        if not bar and a.get("AXRole") in ("AXTextField", "AXComboBox"):
+        if use_bar and not bar and a.get("AXRole") in ("AXTextField", "AXComboBox"):
             ident = f"{a.get('AXIdentifier') or ''} {a.get('AXDescription') or ''}".lower()
             if "address" in ident or "web_browser_address" in ident:
                 bar = str(a.get("AXValue") or "").strip()
@@ -535,6 +628,16 @@ class MacBackend:
                 return win
         err, wins = AX.AXUIElementCopyAttributeValue(app_el, "AXWindows", None)
         return wins[0] if err == AX.kAXErrorSuccess and wins else None
+
+    def main_window(self, app: AppInfo) -> Any:
+        AX = self.AX
+        err, win = AX.AXUIElementCopyAttributeValue(AX.AXUIElementCreateApplication(app.pid), "AXMainWindow", None)
+        return win if err == AX.kAXErrorSuccess else None
+
+    def windows(self, app: AppInfo) -> list[Any]:
+        AX = self.AX
+        err, wins = AX.AXUIElementCopyAttributeValue(AX.AXUIElementCreateApplication(app.pid), "AXWindows", None)
+        return list(wins) if err == AX.kAXErrorSuccess and wins else []
 
     def attrs(self, el: Any, names: list[str]) -> dict[str, Any]:
         AX = self.AX
@@ -1001,12 +1104,19 @@ class MacController:
         app = self.sys.focused_app()
         from blink.control.safety import bad_scheme, is_browser
         browser = app is not None and is_browser(app.name)
-        url = page_url(self.sys, app) if browser else ""      # read fresh before every action: a click can navigate
-        verdict = self.policy.classify(app, self._window_title(app), url)
+        url, popup = page_place(self.sys, app) if browser else ("", None)     # read fresh before every action: a click can navigate
+        title = self._window_title(app)
+        if popup is not None and popup.owner is not None:       # a pop-up has no title: use its window's
+            title = str(self.sys.attrs(popup.owner, ["AXTitle"]).get("AXTitle") or title)
+        verdict = self.policy.classify(app, title, url)
         if not verdict.can_read:
             return ActionResult(False, f"Refused: {verdict.reason}.")
         if write and verdict.kind == "needs_approval":
             return ActionResult(False, f"Paused: {verdict.reason}. Ask Chad first.", needs_approval=app.name)
+        if write and popup is not None and page and (bad_scheme(url) or not url):
+            why = (f"the page behind this pop-up is a {bad_scheme(url)}: address" if url
+                   else "I can't tell which page this pop-up belongs to")
+            return ActionResult(False, f"Refused: {why}, so I won't touch it. {ANSWER_POPUP}")
         if write and browser and bad_scheme(url):
             return ActionResult(False, f"Refused: this page is a {bad_scheme(url)}: address, and I only read those. "
                                 "Open an ordinary web address and ask again.")

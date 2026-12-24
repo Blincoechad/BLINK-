@@ -42,10 +42,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from blink.config import Settings, settings as default_settings
-from blink.control.mac import ActionResult, parse_keys
+from blink.control.mac import TYPABLE_ROLES, ActionResult, Popup, page_place, parse_keys
 from blink.control.mcp_server import SERVER_NAME, TOOL_NAMES
-from blink.control.safety import (Policy, editor_yes, is_editor, is_settings, needs_yes, settings_pane_kind,
-                                  settings_where)
+from blink.control.safety import (Policy, editor_yes, is_browser, is_decline, is_editor, is_settings, needs_yes,
+                                  popup_question, settings_pane_kind, settings_where)
 from blink.control.stop import StopMonitor, Stopped, orb_escape_watch, set_active
 
 log = logging.getLogger("blink.control.session")
@@ -205,11 +205,27 @@ class ControlJob:
         except Stopped as e:
             return await self._finish_stopped(str(e))
         if changed:
+            question = CHANGED + step.question.removeprefix(CHANGED)
+            now = await asyncio.to_thread(self._popup, self.ctrl.sys.focused_app())
+            if now is not None or step.identity.get("popup") is not None:
+                # A pop-up came, went or changed: the old question may name the wrong site or request.
+                try:
+                    fresh, blocked = await asyncio.to_thread(self._ask_again_about_popup, step, now)
+                except Stopped as e:
+                    return await self._finish_stopped(str(e))
+                if not fresh:
+                    self.pending = None
+                    self._pause_clock()
+                    self.monitor.close()
+                    note = (f"Chad said yes, but the screen changed first, so the step ({step.action}) did NOT run. "
+                            + (blocked or "The pop-up that yes was for is gone.")
+                            + " Read the window again and continue the task from there.")
+                    return await self._run(note, resume=True)
+                question = CHANGED + fresh
             self._pause_clock()
             self.monitor.close()
             self.state = "paused"
-            base = step.question.removeprefix(CHANGED)
-            self.pending = PendingStep(step.action, step.args, CHANGED + base, self._identity_now(step), step.approve_app,
+            self.pending = PendingStep(step.action, step.args, question, self._identity_now(step), step.approve_app,
                                        private=step.private)
             return JobResult("confirm", self.pending.question, self.pending.question, private=step.private)
         self.pending = None
@@ -447,10 +463,16 @@ class ControlJob:
             question, identity, approve = await asyncio.to_thread(self._yes_gate, action, args)
         except Stopped as e:
             return _err(f"Stopped: {e}. Do nothing else.")
-        if question:
+        refused = None
+        if question and identity.get("popup") is not None:      # don't ask for a yes that would be refused anyway
+            try:
+                refused = await asyncio.to_thread(self.ctrl._guard, True)
+            except Stopped as e:
+                return _err(f"Stopped: {e}. Do nothing else.")
+        if question and refused is None:
             self._pause(PendingStep(action, args, question, identity, private=(action == "type_text")))
             return _err("PAUSED: this step needs Chad's spoken yes first. Do nothing else; reply with exactly PAUSED.")
-        result = await self._execute(action, args)
+        result = self.ctrl._done(action, args, refused) if refused else await self._execute(action, args)
         if result.dialog:
             q = result.dialog[0].upper() + result.dialog[1:] + "."
             self._pause(PendingStep(action, args, q, {}, dialog=True))
@@ -557,10 +579,74 @@ class ControlJob:
             if not reason and "\n" in text:
                 reason = needs_yes(app_name, keys="return", focused_role=role, focused_label=flabel,
                                    pane=pane, section=section)
+        popup = self._popup(app) if action in ("click", "double_click", "press_keys", "type_text") else None
+        if popup is not None:
+            asks = self._popup_gate(popup, action, args)
+            if asks is not None:
+                return asks, (self._identity_for(action, args) if asks else {}), ""
         if not reason:
             return "", {}, ""
         question = reason[0].upper() + reason[1:] + ". Shall I go ahead, sir?"
         return question, self._identity_for(action, args), ""
+
+    def _popup(self, app) -> Popup | None:
+        """The browser pop-up in front right now, if there is one."""
+        if app is None or not is_browser(app.name):
+            return None
+        return page_place(self.ctrl.sys, app)[1]
+
+    def _popup_gate(self, popup: Popup, action: str, args: dict) -> str | None:
+        """
+        A browser pop-up: the question to ask before this step, "" = go ahead, None = the general rules decide.
+        Only turning it down is free. Anything else that could answer it asks, naming the site and the request.
+        """
+        act = ""
+        if action in ("click", "double_click"):
+            el = self._element(args.get("element"))
+            if el is None:
+                if args.get("x") is None or args.get("y") is None:
+                    return None
+                act = "click there"
+            else:
+                shown = self.ctrl.snapshot.popup
+                if shown is None or not self.ctrl.sys.same_element(shown.ref, popup.ref):
+                    return None                 # that element was listed before this pop-up came
+                if el.role == "AXButton" and is_decline(el.label):
+                    return ""
+                if el.role in TYPABLE_ROLES:
+                    return None                 # only puts the cursor there
+                act = f"click {el.label}" if el.label else "click a button I can't read"
+        elif action == "press_keys":
+            try:
+                combos = [str(c) for c in parse_keys(str(args.get("keys", "")))]
+            except ValueError:
+                return None
+            if not any(c.split("+")[-1] in ("return", "enter", "space") for c in combos):
+                return None
+            act = f"press {', '.join(combos)}"     # Return or Space can press Allow
+        elif "\n" in str(args.get("text", "")):
+            act = "type that and press Return"
+        return popup_question(popup.text, popup.url, act) if act else None
+
+    def _ask_again_about_popup(self, step: PendingStep, now: Popup | None) -> tuple[str, str]:
+        """After the yes, a pop-up came, went or changed: (a question about what's there now, why not to ask)."""
+        if now is None and step.identity.get("popup") is not None:
+            return "", ""
+        refused = self.ctrl._guard(True)
+        if refused:
+            return "", refused.text
+        want = step.identity.get("element")
+        if want:
+            match = self._match(want)
+            if match is None:
+                return "", f"A pop-up is open and '{want['label']}' isn't on it."
+            step.args = {**step.args, "element": match.index}
+        return self._popup_gate(now, step.action, step.args) or step.question.removeprefix(CHANGED), ""
+
+    def _match(self, want: dict):
+        snap = self.ctrl.snapshot
+        return next((e for e in (snap.elements if snap else []) if e.role == want["role"]
+                     and e.label == want["label"] and _near(e.position, want["position"])), None)
 
     def _settings_place(self, app) -> tuple[str, str]:
         from blink.control.mac import settings_place
@@ -602,6 +688,9 @@ class ControlJob:
             # Terminal and editor titles change by themselves (running command, size, Claude Code's spinner):
             # for them "same window" means the same window element, not the same title.
             ident["window_ref"] = c.sys.window(app)
+        popup = self._popup(app)
+        if popup is not None:
+            ident["popup"] = popup
         el = self._element(args.get("element"))
         if el is not None:
             ident["element"] = {"role": el.role, "label": el.label, "position": el.position}
@@ -634,11 +723,15 @@ class ControlJob:
                 return True
         elif c._window_title(app) != ident.get("window"):
             return True
+        was, now = ident.get("popup"), self._popup(app)
+        if (was is None) != (now is None):
+            return True
+        if was is not None and not (c.sys.same_element(was.ref, now.ref) and was.text == now.text
+                                    and was.url == now.url):
+            return True                      # another pop-up, or the page behind it moved on
         want = ident.get("element")
         if want:
-            match = next((e for e in (c.snapshot.elements if c.snapshot else [])
-                          if e.role == want["role"] and e.label == want["label"] and _near(e.position, want["position"])),
-                         None)
+            match = self._match(want)
             if match is None:
                 return True
             step.args = {**step.args, "element": match.index}     # same control, maybe a new number
