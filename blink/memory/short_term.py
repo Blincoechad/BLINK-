@@ -4,10 +4,12 @@ Short-term memory: the current conversation.
 - Keeps the full history so follow-ups ("do that again", "what about tomorrow?") work.
 - When it grows long, the oldest part is summarised (by a cheap LLM call) and dropped.
 - After BLINK_CONVERSATION_IDLE_MIN minutes of silence the conversation resets,
-  but its summary is kept and shown to the model as background.
+  but its summary is kept and shown to the model as background. The reset never waits for an AI:
+  a plain summary is used at once, and a better one replaces it when it's ready.
 """
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Awaitable, Callable
 
@@ -28,6 +30,7 @@ class Conversation:
         self.messages: list[dict] = []
         self.summary: str = ""
         self.last_activity = time.time()
+        self._summary_task: asyncio.Task | None = None      # the better summary being written after a reset
 
     # ------------------------------------------------------------------ basics
     def add(self, message: dict) -> None:
@@ -65,12 +68,24 @@ class Conversation:
         return bool(self.messages) and (now or time.time()) - self.last_activity > self.idle_seconds
 
     async def maybe_reset(self, now: float | None = None) -> bool:
-        """Reset after the idle timeout, keeping a summary. Returns True if it reset."""
+        """Reset after the idle timeout, keeping a summary. Returns True if it reset. Never waits for an AI."""
         if not self.is_idle(now):
             return False
-        self.summary = await self._summarize(self.messages)
+        old, previous = self.messages, self.summary
         self.messages = []
+        self.summary = placeholder = self._plain_summary(previous, old)
+        if self.summarizer:
+            self._summary_task = asyncio.create_task(self._improve_summary(previous, old, placeholder))
         return True
+
+    async def _improve_summary(self, previous: str, old: list[dict], placeholder: str) -> None:
+        """Swap the plain summary for the AI's, unless something newer has replaced it meanwhile."""
+        try:
+            better = await self.summarizer(previous, old)
+        except Exception:
+            return                              # the plain summary stays
+        if better and better.strip() and self.summary == placeholder:
+            self.summary = better.strip()
 
     async def maybe_trim(self) -> bool:
         """Summarise and drop the oldest messages when the conversation gets long."""
@@ -100,7 +115,11 @@ class Conversation:
                     return result.strip()
             except Exception:
                 pass  # fall back to the plain summary below
-        # Fallback: keep the last few user requests verbatim (no LLM needed).
+        return self._plain_summary(self.summary, messages)
+
+    @staticmethod
+    def _plain_summary(previous: str, messages: list[dict]) -> str:
+        """The last few user requests verbatim (no LLM needed)."""
         asks = [m["content"] for m in messages if m["role"] == "user" and m.get("content")][-5:]
-        prefix = (self.summary + " ") if self.summary else ""
+        prefix = (previous + " ") if previous else ""
         return (prefix + "Earlier he asked: " + "; ".join(a[:120] for a in asks)).strip()
