@@ -80,6 +80,8 @@ class Settings:
     claude_code_path: str = field(default_factory=lambda: _str("CLAUDE_CODE_PATH", "claude"))
     claude_code_model: str = field(default_factory=lambda: _str("CLAUDE_CODE_MODEL", "sonnet"))
     claude_code_fast_model: str = field(default_factory=lambda: _str("CLAUDE_CODE_FAST_MODEL", "haiku"))
+    # Small talk and simple facts go to CLAUDE_CODE_FAST_MODEL, everything else to CLAUDE_CODE_MODEL (blink/brain/model_picker.py).
+    model_picker: bool = field(default_factory=lambda: _str("MODEL_PICKER", "off").lower() in ("1", "on", "true", "yes"))
     claude_code_daily_soft_limit: int = field(default_factory=lambda: _int("CLAUDE_CODE_DAILY_SOFT_LIMIT", 150))
     claude_code_timeout_s: int = field(default_factory=lambda: _int("CLAUDE_CODE_TIMEOUT_S", 120))
     # Give up on Claude Code (and fall back) if it hasn't started answering in this many seconds; 0 = off.

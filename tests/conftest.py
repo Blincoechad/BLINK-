@@ -22,7 +22,7 @@ def cfg(tmp_path):
     s = Settings()
     return dataclasses.replace(s, data_dir=tmp_path, logs_dir=tmp_path, groq_api_key="test-key",
                                daily_budget_usd=0.0, brain="auto", follow_up_mode="questions",
-                               local_commands=False,    # older tests check the Claude route for these
+                               local_commands=False, model_picker=False,   # older tests check the Claude route for these
                                vad_silence_ms=700)      # the default, whatever his .env says
 
 

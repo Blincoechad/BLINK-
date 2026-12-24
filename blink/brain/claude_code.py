@@ -162,6 +162,7 @@ class ClaudeCodeProvider(BrainProvider):
         filt = ToolTagFilter()
         usage = {"input_tokens": 0, "output_tokens": 0}
         got_result_error = None
+        actual_model = model            # "sonnet" until Claude Code says which one that is
         loop = asyncio.get_running_loop()
         overall_deadline = loop.time() + self.cfg.claude_code_timeout_s
         first_wait = self.cfg.claude_code_first_token_timeout_s
@@ -180,6 +181,8 @@ class ClaudeCodeProvider(BrainProvider):
                     except json.JSONDecodeError:
                         continue
                     self._handle_meta_line(obj)
+                    if obj.get("type") == "system" and obj.get("model"):
+                        actual_model = obj["model"]
                     if obj.get("type") == "stream_event":
                         ev = obj.get("event", {})
                         if not started_output and ev.get("type") == "content_block_delta":
@@ -229,7 +232,7 @@ class ClaudeCodeProvider(BrainProvider):
         _, calls = parse_text_tool_calls(filt.raw)
         for c in calls[:1]:  # one tool per reply keeps the loop predictable
             yield BrainEvent("tool_call", tool_call=c)
-        yield BrainEvent("done", usage=usage, model=model)
+        yield BrainEvent("done", usage=usage, model=actual_model)
 
     # ------------------------------------------------------------------ dev jobs
     async def run_dev_task(self, instruction: str, cwd: Path | str) -> str:

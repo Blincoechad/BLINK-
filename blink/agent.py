@@ -24,6 +24,7 @@ from typing import Awaitable, Callable
 
 from blink import local_commands, trace
 from blink.brain.base import ProviderUnavailable
+from blink.brain.model_picker import pick_tier
 from blink.brain.router import BrainRouter, classify
 from blink.config import Settings, settings as default_settings
 from blink.context import SituationalContext
@@ -161,6 +162,7 @@ class Agent:
         self._last_categories: set[str] = set()
         self._persona_template = self.cfg.persona_path.read_text()
         self._cancelled = False
+        self._was_answering = False      # was this sentence a reply to BLINK's question?
         self.conversation_over = False   # set when he dismisses BLINK; the voice loop stops listening
 
     @property
@@ -283,6 +285,7 @@ class Agent:
         self.state.set(State.THINKING)
         route = classify(text)
         trace.set(path="brain", route=route)
+        self._was_answering = self._answering()
         self.conversation.add_user(text)
         try:
             await self._run_brain(text, route, say, result, started)
@@ -344,12 +347,16 @@ class Agent:
         if route != "fast" and order and order[0] == "claude_code":
             await say("One moment, sir.")
 
+        tier = pick_tier(text, route, extra_tools=bool(select_categories(text) - CORE_CATEGORIES),
+                         answering=self._was_answering) if self.cfg.model_picker else "standard"
+        trace.set(tier=tier)
+
         wants_action = bool(ACTION_REQUEST_RE.search(text))
         nudged = False
         started_lines: set[str] = set()
         for _round in range(MAX_TOOL_ROUNDS):
             splitter = SentenceSplitter()
-            text_out, calls = "", []
+            text_out, calls, model = "", [], ""
             # Until a tool has run for an action request, hold the words back: they may be a false "Opening it".
             hold = wants_action and not result.tools_used
             held: list[str] = []
@@ -360,7 +367,8 @@ class Agent:
                 else:
                     await say(sentence)
 
-            async for ev in self.router.stream(system, self.conversation.history(), tool_schemas, route=route):
+            async for ev in self.router.stream(system, self.conversation.history(), tool_schemas, route=route,
+                                              fast_model=tier == "quick" and _round == 0):
                 if self._cancelled:
                     break
                 if ev.type == "text":
@@ -376,8 +384,11 @@ class Agent:
                     trace.mark("notice", text=ev.text)
                     self.bus.emit("alert", {"level": "info", "text": ev.text})
                     await say(ev.text)
+                elif ev.type == "done":
+                    model = ev.model
             result.provider = self.router.last_provider
-            trace.mark("brain_done", provider=result.provider, round=_round, tool_calls=[c["name"] for c in calls])
+            trace.set(model=model)
+            trace.mark("brain_done", provider=result.provider, model=model, round=_round, tool_calls=[c["name"] for c in calls])
             for sentence in splitter.flush():
                 await out(sentence)
             if hold and not calls and not self._cancelled and self._claims_without_acting(text_out):
