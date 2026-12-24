@@ -286,6 +286,7 @@ class VoicePipeline:
     async def _listen_and_respond(self, frames: asyncio.Queue, preroll: list[np.ndarray] | None = None,
                                   first_text: str | None = None, first_stt_ms: float | None = None) -> None:
         follow_ups = 0
+        relistened = False      # one more listen after noise while a yes/no is waiting
         while True:
             if self.mic.muted:
                 return
@@ -357,8 +358,12 @@ class VoicePipeline:
                 log.info("speech recognised as blank/noise (%.1f s of audio)", len(audio) / 16000)
                 trace.set(outcome="blank_transcript")
                 trace.end()
+                if self.agent.pending and not relistened:
+                    relistened = True           # a door slamming is not his answer: listen once more
+                    continue
                 machine.set(State.IDLE)
                 return
+            relistened = False
             log.info("heard: %s (stt %.0f ms)", text, stt_ms)
 
             interrupted = await self._converse(text, stt_ms, frames)

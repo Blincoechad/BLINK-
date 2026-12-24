@@ -292,3 +292,16 @@ async def test_background_before_he_speaks_does_not_set_a_low_bar():
 
 def test_pause_voice_ratio_defaults_on(cfg):
     assert cfg.vad_pause_voice_ratio == 0.4
+
+
+@pytest.mark.parametrize("heard, said", [
+    ("(door slams)", ""), ("(dramatic music)", ""), ("[MUSIC PLAYING]", ""), ("*sighs*", ""), ("♪ ♪", ""),
+    ("♪ (upbeat music) ♪", ""), ("...", ""), ("(coughs) Thank you.", ""),
+    ("They're all nice. (crowd chattering)", "They're all nice."),
+    ("[door closes] Open Safari.", "Open Safari."), ("Open (coughs) Safari .", "Open Safari."),
+    ("(music) Blink, what time is it?", "Blink, what time is it?"),
+    ("What's 5 * 3 * 2?", "What's 5 * 3 * 2?"), ("Yes.", "Yes."), ("Volume 40%.", "Volume 40%."),
+])
+def test_sounds_are_not_words(heard, said):
+    from blink.audio.stt import clean_transcript
+    assert clean_transcript(heard) == said

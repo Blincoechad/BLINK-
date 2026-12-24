@@ -152,3 +152,35 @@ def test_follow_up_cap_and_off(cfg, tracker, reg, speaker):  # noqa: F811
     assert p._wants_follow_up(0) and p._wants_follow_up(1) and not p._wants_follow_up(2)
     p.cfg = __import__("dataclasses").replace(p.cfg, follow_up_mode="off")
     assert not p._wants_follow_up(0)
+
+
+async def _pending_text(p, texts):
+    """A read-back is waiting; `texts` are what STT hears next, one per utterance."""
+    from blink.agent import PendingAction
+    p.stt.texts = list(texts)
+    p.agent.pending = PendingAction(call={"id": "1", "name": "send_text", "arguments": {"to": "Mom", "message": "hi"}},
+                                    readback="Shall I send it, sir?", route="private")
+    frames = asyncio.Queue()
+
+    async def live():
+        for i in range(len(texts)):
+            while len(p.stt.heard) < i:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+            for f in [tone(0.3)] * 25 + [SILENCE] * 15:
+                frames.put_nowait(f)
+    await asyncio.gather(live(), p._listen_and_respond(frames))
+
+
+async def test_noise_neither_cancels_nor_confirms(cfg, tracker, reg, speaker):  # noqa: F811
+    p, _ = _follow_up_pipeline(cfg, tracker, reg, speaker, [], [])
+    await _pending_text(p, ["", "yes, send it"])          # "(door slams)" is cleaned to ""
+    assert reg.executed == [("send_text", "Mom", "hi")] and speaker.engine.said == ["Sent, sir."]
+    await speaker.close()
+
+
+async def test_noise_twice_leaves_the_question_open(cfg, tracker, reg, speaker):  # noqa: F811
+    p, _ = _follow_up_pipeline(cfg, tracker, reg, speaker, [], [])
+    await _pending_text(p, ["", ""])                      # only one extra listen, then back to waiting for "Blink"
+    assert reg.executed == [] and speaker.engine.said == [] and p.agent.pending is not None
+    await speaker.close()

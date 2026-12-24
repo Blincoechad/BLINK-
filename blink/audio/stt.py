@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import re
 import shutil
 import socket
 import tempfile
@@ -45,9 +46,17 @@ def to_wav_bytes(audio: np.ndarray, rate: int = SAMPLE_RATE) -> bytes:
     return buf.getvalue()
 
 
+# Whisper writes sounds as "(door slams)", "[MUSIC]", "*sighs*" or music notes. None of it was said by him.
+SOUNDS_RE = re.compile(r"\([^()]*\)|\[[^\[\]]*\]|\*(?=\S)[^*]+(?<=\S)\*|[♩♪♫♬🎵🎶]")
+
+
 def clean_transcript(text: str) -> str:
-    text = " ".join(text.replace("\n", " ").split()).strip()
-    if text.lower() in HALLUCINATIONS or text.startswith("[") and text.endswith("]"):
+    """Only the words he said; "" when there are none (noise, music, whisper's stock phrases for silence)."""
+    text = " ".join(text.split())
+    if text.lower() in HALLUCINATIONS:
+        return ""
+    text = re.sub(r"\s+([.,!?])", r"\1", " ".join(SOUNDS_RE.sub(" ", text).split()))
+    if text.lower() in HALLUCINATIONS or not any(ch.isalnum() for ch in text):
         return ""
     return text
 
