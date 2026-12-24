@@ -37,6 +37,10 @@ class ProviderUnavailable(ProviderError):
     """The provider isn't configured (no key, CLI not installed)."""
 
 
+class Offline(ProviderUnavailable):
+    """The Mac has no network, so no other provider can help either."""
+
+
 @dataclass
 class BrainEvent:
     type: str                       # "text" | "tool_call" | "done"

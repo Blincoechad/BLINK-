@@ -27,7 +27,8 @@ import time
 from typing import AsyncIterator
 
 from blink.brain.anthropic_api import AnthropicAPIProvider
-from blink.brain.base import BrainEvent, BrainProvider, ProviderError, ProviderUnavailable, QuotaExceeded
+from blink import net
+from blink.brain.base import BrainEvent, BrainProvider, Offline, ProviderError, ProviderUnavailable, QuotaExceeded
 from blink.brain.claude_code import ClaudeCodeProvider
 from blink.brain.groq_provider import GroqProvider
 from blink.config import Settings, settings as default_settings
@@ -149,7 +150,8 @@ class BrainRouter:
             msgs = messages if name != "groq" else redact_private(messages)
             yielded_text = False
             try:
-                async for ev in provider.stream(system, msgs, tools, fast=fast_model):
+                last = name == candidates[-1] and getattr(provider, "can_be_patient", False)
+                async for ev in provider.stream(system, msgs, tools, fast=fast_model, **({"patient": True} if last else {})):
                     if ev.type == "text":
                         yielded_text = True
                     yield ev
@@ -162,6 +164,10 @@ class BrainRouter:
             except (QuotaExceeded, ProviderUnavailable, ProviderError) as e:
                 log.warning("provider %s failed: %s", name, e)
                 last_error = e
+                if isinstance(e, Offline):
+                    raise                   # no network: the others can't help, and none of them is at fault
+                if not yielded_text and not isinstance(e, (QuotaExceeded, ProviderUnavailable)) and await net.is_offline():
+                    raise Offline("the Mac is offline") from e
                 self._cooling[name] = time.monotonic() + (QUOTA_COOLDOWN_S if isinstance(e, QuotaExceeded)
                                                           else FAIL_COOLDOWN_S)
                 if yielded_text:

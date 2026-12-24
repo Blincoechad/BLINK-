@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
 from blink import local_commands, trace
-from blink.brain.base import ProviderUnavailable
+from blink.brain.base import Offline, ProviderUnavailable
 from blink.brain.model_picker import pick_tier
 from blink.brain.router import BrainRouter, classify
 from blink.config import Settings, settings as default_settings
@@ -289,6 +289,12 @@ class Agent:
         self.conversation.add_user(text)
         try:
             await self._run_brain(text, route, say, result, started)
+        except Offline:
+            log.warning("offline: no brain can be reached")
+            trace.set(outcome="offline")
+            line = "We're offline, sir."
+            self.conversation.add_assistant(line)
+            await say(line)
         except ProviderUnavailable as e:
             log.error("no brain: %s", e)
             self.state.error(str(e))

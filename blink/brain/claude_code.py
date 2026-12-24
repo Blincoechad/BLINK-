@@ -23,7 +23,8 @@ import shutil
 from pathlib import Path
 from typing import AsyncIterator
 
-from blink.brain.base import (BrainEvent, BrainProvider, ProviderError, ProviderUnavailable, QuotaExceeded,
+from blink import net
+from blink.brain.base import (BrainEvent, BrainProvider, Offline, ProviderError, ProviderUnavailable, QuotaExceeded,
                               approx_tokens, messages_as_transcript, parse_text_tool_calls, tools_as_text)
 from blink.config import Settings, settings as default_settings
 from blink.cost.tracker import CostTracker, get_tracker
@@ -32,6 +33,9 @@ log = logging.getLogger("blink.brain.claude_code")
 
 TAG = "<tool_call>"
 END_TAG = "</tool_call>"
+
+PATIENT_FIRST_TOKEN_S = 25      # how long to wait for the first word when no other brain could take over
+OFFLINE_CHECK_AFTER_S = 0.6     # still nothing by now: check for a network, in the background
 
 # Tools Claude Code may use (without prompting) during developer jobs.
 DEV_ALLOWED_TOOLS = [
@@ -81,6 +85,7 @@ class ToolTagFilter:
 
 class ClaudeCodeProvider(BrainProvider):
     name = "claude_code"
+    can_be_patient = True       # stream() takes `patient`
 
     def __init__(self, cfg: Settings | None = None, tracker: CostTracker | None = None) -> None:
         self.cfg = cfg or default_settings
@@ -132,7 +137,8 @@ class ClaudeCodeProvider(BrainProvider):
                 raise QuotaExceeded("Claude subscription limit reached")
 
     async def stream(self, system: str, messages: list[dict], tools: list[dict] | None = None,
-                     fast: bool = False) -> AsyncIterator[BrainEvent]:
+                     fast: bool = False, patient: bool = False) -> AsyncIterator[BrainEvent]:
+        """`patient`: nobody can take over (e.g. private data), so a slow start beats no answer."""
         if not self.available():
             raise ProviderUnavailable("Claude Code CLI not found (set CLAUDE_CODE_PATH)")
         self._check_quota()
@@ -166,6 +172,9 @@ class ClaudeCodeProvider(BrainProvider):
         loop = asyncio.get_running_loop()
         overall_deadline = loop.time() + self.cfg.claude_code_timeout_s
         first_wait = self.cfg.claude_code_first_token_timeout_s
+        if patient and first_wait > 0:
+            first_wait = max(first_wait, PATIENT_FIRST_TOKEN_S)
+        offline_watch = asyncio.create_task(self._stop_if_offline(proc))
         started_output = False
         try:
             # Until Claude starts writing, wait at most CLAUDE_CODE_FIRST_TOKEN_TIMEOUT_S, so a stuck
@@ -187,6 +196,7 @@ class ClaudeCodeProvider(BrainProvider):
                         ev = obj.get("event", {})
                         if not started_output and ev.get("type") == "content_block_delta":
                             started_output = True
+                            offline_watch.cancel()
                             deadline.reschedule(overall_deadline)
                         if ev.get("type") == "content_block_delta" and ev.get("delta", {}).get("type") == "text_delta":
                             text = filt.feed(ev["delta"]["text"])
@@ -206,11 +216,15 @@ class ClaudeCodeProvider(BrainProvider):
             raise ProviderError("Claude Code timed out" + ("" if started_output else
                                                          " before it started answering")) from e
         finally:
+            went_offline = offline_watch.done() and not offline_watch.cancelled() and offline_watch.result()
+            offline_watch.cancel()
             if proc.returncode is None:
                 try:
                     await asyncio.wait_for(proc.wait(), 5)
                 except TimeoutError:
                     proc.kill()
+        if went_offline:
+            raise Offline("the Mac is offline")
 
         tail = filt.flush()
         if tail:
@@ -233,6 +247,21 @@ class ClaudeCodeProvider(BrainProvider):
         for c in calls[:1]:  # one tool per reply keeps the loop predictable
             yield BrainEvent("tool_call", tool_call=c)
         yield BrainEvent("done", usage=usage, model=actual_model)
+
+    @staticmethod
+    async def _stop_if_offline(proc: asyncio.subprocess.Process) -> bool:
+        """
+        Runs beside a turn that hasn't answered yet, so a normal turn never waits for it. Offline, Claude
+        Code would retry until the timeout: end it instead. Two checks, in case Wi-Fi is just reconnecting.
+        """
+        await asyncio.sleep(OFFLINE_CHECK_AFTER_S)
+        if not await net.is_offline():
+            return False
+        await asyncio.sleep(0.5)
+        if not await net.is_offline() or proc.returncode is not None:
+            return False
+        proc.kill()
+        return True
 
     # ------------------------------------------------------------------ dev jobs
     async def run_dev_task(self, instruction: str, cwd: Path | str) -> str:

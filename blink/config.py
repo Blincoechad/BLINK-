@@ -71,7 +71,7 @@ class Settings:
     groq_fast_model: str = field(default_factory=lambda: _str("GROQ_FAST_MODEL", "openai/gpt-oss-20b"))
     groq_rpm_limit: int = field(default_factory=lambda: _int("GROQ_RPM_LIMIT", 30))
     groq_rpd_limit: int = field(default_factory=lambda: _int("GROQ_RPD_LIMIT", 1000))
-    groq_tpm_limit: int = field(default_factory=lambda: _int("GROQ_TPM_LIMIT", 12000))
+    groq_tpm_limit: int = field(default_factory=lambda: _int("GROQ_TPM_LIMIT", 8000))
     groq_tpd_limit: int = field(default_factory=lambda: _int("GROQ_TPD_LIMIT", 100000))
 
     # "open Safari", "volume 40", "what time is it" done on the Mac without an AI call (blink/local_commands.py).
@@ -85,7 +85,8 @@ class Settings:
     claude_code_daily_soft_limit: int = field(default_factory=lambda: _int("CLAUDE_CODE_DAILY_SOFT_LIMIT", 150))
     claude_code_timeout_s: int = field(default_factory=lambda: _int("CLAUDE_CODE_TIMEOUT_S", 120))
     # Give up on Claude Code (and fall back) if it hasn't started answering in this many seconds; 0 = off.
-    claude_code_first_token_timeout_s: float = field(default_factory=lambda: _float("CLAUDE_CODE_FIRST_TOKEN_TIMEOUT_S", 25))
+    # When no other brain could take over (private data), it gets 25 s instead.
+    claude_code_first_token_timeout_s: float = field(default_factory=lambda: _float("CLAUDE_CODE_FIRST_TOKEN_TIMEOUT_S", 10))
     claude_code_dev_timeout_s: int = field(default_factory=lambda: _int("CLAUDE_CODE_DEV_TIMEOUT_S", 900))
     projects_dir: Path = field(default_factory=lambda: _path("BLINK_PROJECTS_DIR", "~/DesktopFolders/WebsiteBuild"))
 

@@ -58,3 +58,13 @@ def _never_touch_the_real_usage_db(monkeypatch, tmp_path):
     """Tests must not count toward BLINK's real daily limits (blink/data/blink.db)."""
     from blink.cost import tracker as tr
     monkeypatch.setattr(tr, "_tracker", tr.CostTracker(tmp_path / "global-usage.db"))
+
+
+@pytest.fixture(autouse=True)
+def _online(monkeypatch):
+    """The offline check must not touch the network; tests that need "offline" replace this."""
+    from blink import net
+
+    async def online(timeout=1.0):
+        return False
+    monkeypatch.setattr(net, "is_offline", online)
