@@ -6,8 +6,8 @@ File & developer actions.
   run_script          npm run <script> / python <file>
   git_status          safe;  git_commit and git_push are `confirm`
   move_to_trash       `confirm`; uses the Finder Trash, never `rm`
-  dev_build           hands a big job (scaffold an app, multi-file change) to Claude Code in the
-                      background and tells Chad when it's finished
+  dev_build           `confirm`; hands a big job (scaffold an app, multi-file change) to Claude Code in
+                      the background and tells Chad when it's finished
 Projects live in BLINK_PROJECTS_DIR (default ~/DesktopFolders/WebsiteBuild).
 """
 from __future__ import annotations
@@ -294,10 +294,20 @@ async def move_to_trash(path: str):
 
 
 # ============================================================================ Claude Code hand-off
+def _dev_build_readback(a: dict) -> str:
+    """Project and job, short enough to listen to (the job itself can be several paragraphs)."""
+    folder = resolve_project(a["project"])
+    job = " ".join(str(a["instruction"]).split())
+    if len(job) > 220:
+        job = job[:220].rsplit(" ", 1)[0].rstrip(",;:.") + ", and some more detail"
+    where = folder.name if folder.exists() else f"a new project, {folder.name}"
+    return f"I'd have Claude work on {where}. The job: {job.rstrip('.')}. Shall I start it, sir?"
+
+
 @tool("dev_build", "Hand a substantial coding job to Claude Code (scaffold an app, add a feature, multi-file changes, "
                    "fix a bug) inside a project folder. Runs in the background; BLINK announces when it's done.",
       {"project": {"type": "string"}, "instruction": {"type": "string", "description": "detailed description of the job"}},
-      required=["project", "instruction"], category="dev")
+      required=["project", "instruction"], category="dev", risk="confirm", readback=_dev_build_readback)
 async def dev_build(project: str, instruction: str):
     from blink.brain.claude_code import ClaudeCodeProvider
     provider = ClaudeCodeProvider()

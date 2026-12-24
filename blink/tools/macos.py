@@ -8,6 +8,9 @@ import asyncio
 from dataclasses import dataclass
 
 
+TIMED_OUT = 124             # CmdResult.code when a command was stopped for taking too long
+
+
 @dataclass
 class CmdResult:
     code: int
@@ -32,7 +35,7 @@ async def _default_runner(args: list[str], timeout: float = 15.0, input_text: st
                                           timeout)
     except asyncio.TimeoutError:
         proc.kill()
-        return CmdResult(124, "", "timed out")
+        return CmdResult(TIMED_OUT, "", "timed out")
     return CmdResult(proc.returncode or 0, out.decode(errors="ignore").strip(), err.decode(errors="ignore").strip())
 
 

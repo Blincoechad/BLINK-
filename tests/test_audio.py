@@ -305,3 +305,48 @@ def test_pause_voice_ratio_defaults_on(cfg):
 def test_sounds_are_not_words(heard, said):
     from blink.audio.stt import clean_transcript
     assert clean_transcript(heard) == said
+
+
+# ---------------------------------------------------------------- whisper-server comes back by itself
+async def _whisper(cfg, monkeypatch, starts):
+    """A WhisperCppSTT with no real server: `starts` says whether each start attempt works."""
+    from blink.audio import stt
+    w = stt.WhisperCppSTT(cfg)
+    w.server_bin, w.tries = "whisper-server", 0
+    monkeypatch.setattr(stt, "RESTART_DELAYS_S", (0.02, 0.05))
+
+    async def start():
+        w.tries += 1
+        w._server_ok = starts[min(w.tries, len(starts)) - 1]
+
+    async def cli(wav, prompt=""):
+        return "from the slow one"
+
+    class Down:
+        def __init__(self, **kw): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def post(self, *a, **kw): raise stt.httpx.ConnectError("refused")
+    monkeypatch.setattr(w, "start", start)
+    monkeypatch.setattr(w, "_cli", cli)
+    monkeypatch.setattr(stt.httpx, "AsyncClient", Down)
+    w._server_ok = True
+    return w
+
+
+async def test_whisper_server_is_restarted_after_a_failure(cfg, monkeypatch):
+    w = await _whisper(cfg, monkeypatch, [False, True])
+    text = await w.transcribe(np.zeros(1600, dtype=np.int16), track=False)
+    assert text == "from the slow one" and w.tries == 0         # he isn't kept waiting for the restart
+    await asyncio.wait_for(w._reviver, 2)
+    assert w.tries == 2 and w._server_ok
+    await w.stop()
+
+
+async def test_whisper_restarts_end_when_blink_stops(cfg, monkeypatch):
+    w = await _whisper(cfg, monkeypatch, [False])
+    await w.transcribe(np.zeros(1600, dtype=np.int16), track=False)
+    await w.stop()
+    tries = w.tries
+    await asyncio.sleep(0.15)
+    assert w.tries == tries and w._reviver is None

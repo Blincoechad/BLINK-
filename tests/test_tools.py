@@ -47,7 +47,7 @@ def test_every_tool_has_valid_schema():
 
 def test_risky_tools_require_confirmation():
     for name in ("send_text", "place_call", "gmail_send", "calendar_create_event", "git_commit", "git_push",
-                 "move_to_trash", "sleep_mac", "restart_mac"):
+                 "move_to_trash", "sleep_mac", "restart_mac", "dev_build"):
         assert REG.get(name).risk == "confirm", name
     for name in ("lookup_contact", "read_recent_texts", "gmail_read_thread", "gmail_list_unread", "read_clipboard"):
         assert REG.get(name).private, name
@@ -86,6 +86,18 @@ async def test_quit_asks_first_when_unsaved(cmds):
     cmds.replies["count (every document"] = CmdResult(1, "", "doesn't understand")
     assert not await REG.get("quit_app").needs_confirmation({"app": "Spotify"})
     assert await REG.get("quit_app").needs_confirmation({"app": "Pages"})
+
+
+async def test_quit_when_the_app_does_not_answer(cmds):
+    """Can't tell = ask first, whatever the app. Apps with nothing to save skip the wait."""
+    cmds.replies["count (every document"] = CmdResult(macos.TIMED_OUT, "", "timed out")
+    quit_app = REG.get("quit_app")
+    for app in ("Pages", "Terminal", "Some Unknown App"):
+        assert await quit_app.needs_confirmation({"app": app}), app
+    cmds.clear()
+    for app in ("Spotify", "System Settings", "Settings"):
+        assert not await quit_app.needs_confirmation({"app": app}), app
+    assert cmds == []
 
 
 async def test_applescript_injection_is_quoted(cmds):
@@ -213,6 +225,41 @@ async def test_real_dev_server_lifecycle(tmp_path, monkeypatch):
     assert "site" in running.content
     stop = await REG.execute("stop_dev_server", {"project": "site"})
     assert stop.ok
+
+
+async def test_dev_build_reads_back_and_waits(tmp_path, monkeypatch, cfg, tracker):
+    """A misheard sentence must not set Claude Code loose on his files."""
+    from blink.brain import claude_code
+    from tests.fakes import tool_turn
+    from tests.test_agent import Spoken, make_agent
+    monkeypatch.setattr(settings, "projects_dir", tmp_path)
+    (tmp_path / "JobFisher").mkdir()
+    jobs = []
+
+    class Claude:
+        def available(self):
+            return True
+
+        async def run_dev_task(self, instruction, folder):
+            jobs.append((instruction, folder.name))
+            return "Done."
+    monkeypatch.setattr(claude_code, "ClaudeCodeProvider", Claude)
+    job = {"project": "job fisher", "instruction": "Add a dark mode toggle."}
+    for answer, ran in (("no", []), ("yes", [("Add a dark mode toggle.", "JobFisher")])):
+        agent, _, _ = make_agent(cfg, tracker, REG, [], [tool_turn("dev_build", job)])
+        out = Spoken()
+        res = await agent.handle("refactor job fisher with a dark mode toggle", out)
+        assert res.awaiting_confirmation and jobs == []
+        assert out[-1] == "I'd have Claude work on JobFisher. The job: Add a dark mode toggle. Shall I start it, sir?"
+        await agent.handle(answer, out)
+        await __import__("asyncio").sleep(0.01)
+        assert jobs == ran
+
+
+def test_dev_build_readback_is_short_enough_to_hear(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "projects_dir", tmp_path)
+    line = REG.get("dev_build").readback_text({"project": "shop", "instruction": "Build a page with a cart. " * 40})
+    assert "a new project, shop" in line and "and some more detail" in line and len(line) < 340
 
 
 # ----------------------------------------------------------------- integrations not configured

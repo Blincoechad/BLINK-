@@ -32,6 +32,7 @@ from blink.cost.tracker import estimate_cost, get_tracker
 log = logging.getLogger("blink.audio.stt")
 
 WHISPER_PORT = 8178
+RESTART_DELAYS_S = (2, 10, 30, 60, 300)      # waits before each attempt to bring whisper-server back
 HALLUCINATIONS = {"", "you", "thank you.", "thanks for watching!", "[blank_audio]", "(silence)", "[ silence ]",
                   "[music]", "(music)", "bye.", "."}
 
@@ -81,6 +82,8 @@ class WhisperCppSTT:
         self.server_bin = _find_bin("whisper-server")
         self._server: asyncio.subprocess.Process | None = None
         self._server_ok = False
+        self._reviver: asyncio.Task | None = None
+        self._failures = 0              # in a row; picks the delay
 
     def available(self) -> bool:
         return self.model_path.exists() and bool(self.cli or self.server_bin)
@@ -111,8 +114,16 @@ class WhisperCppSTT:
                 return
             await asyncio.sleep(0.1)
         log.warning("whisper-server didn't start; using whisper-cli per utterance")
+        self._revive_later()
 
     async def stop(self) -> None:
+        if self._reviver:
+            self._reviver.cancel()
+            await asyncio.gather(self._reviver, return_exceptions=True)
+            self._reviver = None
+        await self._end_server()
+
+    async def _end_server(self) -> None:
         if self._server and self._server.returncode is None:
             self._server.terminate()
             try:
@@ -120,6 +131,23 @@ class WhisperCppSTT:
             except asyncio.TimeoutError:
                 self._server.kill()
         self._server_ok = False
+
+    def _revive_later(self) -> None:
+        """Bring whisper-server back in the background; whisper-cli (slower) does the work meanwhile."""
+        if self.server_bin and (self._reviver is None or self._reviver.done()):
+            self._reviver = asyncio.create_task(self._revive())
+
+    async def _revive(self) -> None:
+        while not self._server_ok:
+            delay = RESTART_DELAYS_S[min(self._failures, len(RESTART_DELAYS_S) - 1)]
+            self._failures += 1
+            await asyncio.sleep(delay)
+            log.info("restarting whisper-server (attempt %d)", self._failures)
+            try:
+                await self._end_server()
+                await self.start()
+            except OSError as e:
+                log.warning("whisper-server couldn't be restarted: %s", e)
 
     async def transcribe(self, audio: np.ndarray, prompt: str = "", track: bool = True) -> str:
         """`prompt` biases the vocabulary (e.g. the wake word); `track=False` skips the usage log."""
@@ -136,9 +164,11 @@ class WhisperCppSTT:
                                      files={"file": ("audio.wav", wav, "audio/wav")}, data=data)
                     r.raise_for_status()
                     text = r.json().get("text", "")
+                    self._failures = 0
             except (httpx.HTTPError, ValueError) as e:
                 log.warning("whisper-server failed (%s); falling back to whisper-cli", e)
                 self._server_ok = False
+                self._revive_later()
         if not self._server_ok and not text:
             text = await self._cli(wav, prompt)
         if track:

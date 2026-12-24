@@ -12,13 +12,17 @@ import time
 from pathlib import Path
 
 from blink.tools import macos
-from blink.tools.macos import osascript, permission_hint, q, run
+from blink.tools.macos import TIMED_OUT, osascript, permission_hint, q, run
 from blink.tools.registry import tool
 
 # Apps that usually hold documents: quitting them asks first if we can't tell.
 DOCUMENT_APPS = {"textedit", "pages", "numbers", "keynote", "microsoft word", "microsoft excel",
                  "microsoft powerpoint", "xcode", "visual studio code", "code", "photoshop", "adobe photoshop",
                  "illustrator", "final cut pro", "logic pro", "garageband", "figma", "preview", "notes"}
+# Apps with nothing to save: no need to check.
+NOTHING_TO_SAVE = {"spotify", "music", "podcasts", "tv", "system settings", "calculator", "weather", "clock", "stocks",
+                   "maps", "app store", "activity monitor", "facetime", "find my", "dictionary"}
+UNSAVED_CHECK_S = 1.0       # an app that can answer does so in ~0.2 s; the rest never would
 
 
 def _fail(r, what: str) -> dict:
@@ -42,10 +46,16 @@ async def _has_unsaved(args: dict) -> bool:
     app = args.get("app", "")
     if args.get("force"):
         return True
-    r = await osascript(f'tell application {q(app)} to count (every document whose modified is true)', timeout=3)
+    from blink.control.safety import canonical_app_name
+    name = canonical_app_name(app).lower()
+    if name in NOTHING_TO_SAVE:
+        return False
+    r = await osascript(f'tell application {q(app)} to count (every document whose modified is true)',
+                        timeout=UNSAVED_CHECK_S)
     if r.ok and r.out.strip().isdigit():
         return int(r.out.strip()) > 0
-    return app.lower() in DOCUMENT_APPS
+    # No answer in time: it may have unsaved work, so ask. A clear "I have no documents" is fine to quit.
+    return r.code == TIMED_OUT or name in DOCUMENT_APPS
 
 
 @tool("quit_app", "Quit a running Mac application. Asks first if it may have unsaved work.",

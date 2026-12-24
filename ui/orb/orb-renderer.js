@@ -7,6 +7,10 @@
  *   orb.setMicLevel(0..1); orb.setVoiceLevel(0..1); orb.setMuted(true|false);
  *
  * Palette: #00B4FF (primary), #4FD8FF (highlight), #0A1A2F (deep glow).
+ * When idle it draws about 12 times a second (it's on screen all day); any other state, a change of
+ * mute, or the mouse over it brings back full speed at once. Movement is by elapsed time, so it looks
+ * equally fast either way.
+ *
  * Everything is drawn relative to the canvas size, so it scales from 200px to 600px.
  */
 (function (global) {
@@ -18,6 +22,8 @@
   const RED = [255, 59, 78];
   const GREEN = [60, 255, 190];      // controlling the Mac
   const TAU = Math.PI * 2;
+  const REST_MS = 75;               // wait between idle frames; the next screen refresh makes it ~83 ms
+  const SETTLE_MS = 1500;           // stay at full speed this long after a change, so it glides into idle
 
   const lerp = (a, b, t) => a + (b - a) * t;
   const mix = (c1, c2, t) => [lerp(c1[0], c2[0], t), lerp(c1[1], c2[1], t), lerp(c1[2], c2[2], t)];
@@ -48,6 +54,16 @@
       this.lastRipple = 0;
       this.particleCount = opts.particles || 70;
       this.running = false;
+      this.hover = false;
+      this.busyUntil = 0;            // full speed until then
+      this._timer = null;
+      this._tick = (now) => {
+        if (!this.running) return;
+        this._frame(now);
+        this._next();
+      };
+      canvas.addEventListener('mouseenter', () => { this.hover = true; this._wake(); });
+      canvas.addEventListener('mouseleave', () => { this.hover = false; });
       this._resize();
       this._makeParticles();
       this._makeRings();
@@ -57,24 +73,39 @@
     // ------------------------------------------------------------------ public API
     setState(s) {
       if (!STATES[s]) return;
-      if (s === 'error') this.errorUntil = performance.now() + 900;  // brief amber flash
+      const now = performance.now();
+      if (s === 'error') this.errorUntil = now + 900;  // brief amber flash
+      if (s !== this.state || s === 'error') this.busyUntil = Math.max(now, this.errorUntil) + SETTLE_MS;
       this.state = s;
+      this._wake();
     }
     setMicLevel(v) { this.mic = Math.max(0, Math.min(1, v || 0)); }
     setVoiceLevel(v) { this.voice = Math.max(0, Math.min(1, v || 0)); }
-    setMuted(m) { this.muted = !!m; }
+    setMuted(m) {
+      if (this.muted !== !!m) this.busyUntil = Math.max(this.busyUntil, performance.now() + SETTLE_MS);
+      this.muted = !!m;
+      this._wake();
+    }
     start() {
       if (this.running) return;
       this.running = true;
       this.last = performance.now();
-      const loop = (now) => {
-        if (!this.running) return;
-        this._frame(now);
-        requestAnimationFrame(loop);
-      };
-      requestAnimationFrame(loop);
+      requestAnimationFrame(this._tick);
     }
-    stop() { this.running = false; }
+    stop() { this.running = false; clearTimeout(this._timer); this._timer = null; }
+
+    // ------------------------------------------------------------------ frame rate
+    _resting() { return this.state === 'idle' && !this.hover && performance.now() > this.busyUntil; }
+    _next() {
+      if (!this._resting()) { requestAnimationFrame(this._tick); return; }
+      this._timer = setTimeout(() => { this._timer = null; requestAnimationFrame(this._tick); }, REST_MS);
+    }
+    _wake() {
+      if (this._timer === null || this._resting()) return;
+      clearTimeout(this._timer);     // cut the idle wait short
+      this._timer = null;
+      requestAnimationFrame(this._tick);
+    }
 
     // ------------------------------------------------------------------ setup
     _resize() {
@@ -136,7 +167,7 @@
 
     // ------------------------------------------------------------------ frame
     _frame(now) {
-      const dt = Math.min(0.05, (now - this.last) / 1000);
+      const dt = Math.min(0.15, (now - this.last) / 1000);   // above an idle frame, so idle isn't slowed down
       this.last = now;
       const t = now / 1000;
       const target = STATES[this.state] || STATES.idle;
