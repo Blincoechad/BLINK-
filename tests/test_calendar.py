@@ -262,6 +262,45 @@ async def test_shift_rule_by_title_both_or_unset(goog, monkeypatch):
     assert "instead of guessing" in g.feed.brief()
 
 
+@pytest.fixture
+def double(goog, monkeypatch):
+    """A rota app that only sends start times, as 5-minute events: a double today (now is 1 PM)."""
+    monkeypatch.setattr(g.settings, "work_calendars", [])
+    monkeypatch.setattr(g.settings, "work_titles", ["Rota:"])
+    goog.items[SHIFTS] = [ev("Rota: In", "2026-12-24T11:30:00", "2026-12-24T11:35:00", uid="a"),
+                          ev("Rota: In", "2026-12-24T16:30:00", "2026-12-24T16:35:00", uid="b")]
+    goog.items[ME].append(ev("Call bank", "2026-12-24T15:00:00", "2026-12-24T15:05:00"))
+    return goog
+
+
+async def test_start_only_shifts_never_give_a_false_end_time(double):
+    r = await g.calendar_events("today")
+    first, call, second = r["events"]
+    assert (first["start"], second["start"]) == ("11:30 AM", "4:30 PM")          # both halves of the double
+    assert first["end"] == second["end"] == "" and "isn't listed" in second["note"]
+    assert call["end"] == "3:05 PM" and "note" not in call                       # short, but not a shift
+    brief = g.feed.brief()
+    assert "starts 4:30 PM (end time not listed)" in brief and "call him free" in brief
+    assert "4:35" not in brief + json.dumps(r) and "11:35" not in brief + json.dumps(r)
+    assert "16:35" not in json.dumps(await g.feed.today())
+
+
+async def test_after_a_start_only_shift_begins_blink_does_not_say_he_is_off(double, monkeypatch):
+    r = await g.calendar_work_shifts()
+    assert [e["start"] for e in r["events"]] == ["4:30 PM"]
+    assert r["at_work_now"].startswith("unknown") and "11:30 AM" in r["at_work_now"]
+    monkeypatch.setattr(g.feed, "_now", lambda: NOW.replace(hour=9))
+    assert (await g.calendar_work_shifts())["at_work_now"] is False              # nothing has started yet
+    monkeypatch.setattr(g.feed, "_now", lambda: NOW + timedelta(days=1))
+    assert (await g.calendar_work_shifts())["at_work_now"] is False              # yesterday's shift
+
+
+async def test_shifts_with_real_end_times_keep_them(goog):
+    r = await g.calendar_work_shifts("saturday")
+    assert r["events"][0]["end"] == "10:00 PM" and "note" not in r["events"][0]
+    assert "4:00 PM to 10:00 PM Bar 4p" in g.feed.brief() and "not listed" not in g.feed.brief()
+
+
 # ---------------------------------------------------------------------------- adding
 def test_readback_says_the_real_date():
     t = registry.get("calendar_create_event")

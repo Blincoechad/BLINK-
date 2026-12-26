@@ -109,7 +109,7 @@ BLINK reads every calendar that's switched on in Google Calendar (synced work sh
 6. Move it to `blink/secrets/credentials.json`.
 7. Run `.venv/bin/python -m blink.tools.google --auth`. In the browser choose your account, click **Advanced → Go to BLINK** past "Google hasn't verified this app" (it's your own app), tick **both** Calendar boxes and continue. The sign-in is saved to `blink/secrets/google_token.json`, readable only by you.
 8. Run `.venv/bin/python -m blink.tools.google --check` to see your calendars and next three events.
-9. Tell BLINK which events are work shifts, in `.env`: `BLINK_WORK_CALENDARS=` (calendar names) and/or `BLINK_WORK_TITLES=` (words in the title). Until then it says it doesn't know rather than guess.
+9. Tell BLINK which events are work shifts, in `.env`: `BLINK_WORK_CALENDARS=` (calendar names) and/or `BLINK_WORK_TITLES=` (words in the title). Until then it says it doesn't know rather than guess. Some scheduling apps only send a start time, as a 5-minute event: BLINK treats a shift of 15 minutes or less as "starts at", says the end time isn't listed, and doesn't assume you're free afterwards.
 10. Restart BLINK.
 
 The calendar is refreshed every 5 minutes in the background, so answers don't wait for Google. If the sign-in expires or Google can't be reached, BLINK says so; it never calls your day clear without having read it.

@@ -25,6 +25,7 @@ from blink.config import settings
 log = logging.getLogger("blink.calendar")
 
 DAYS_AHEAD = 60
+START_ONLY = timedelta(minutes=15)     # a "shift" this short is only a start time: some rota apps send no end
 FRESH_S = 15 * 60          # older than this, an answer reads Google again (or says how old it is)
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
@@ -115,7 +116,13 @@ def merge(lists: list[list[dict]]) -> list[dict]:
 
 def public(e: dict) -> dict:
     """An event without the internal fields, for tools, alerts and the HUD."""
-    return {**{k: v for k, v in e.items() if not k.startswith("_")}, "work_shift": is_shift(e)}
+    out = {**{k: v for k, v in e.items() if not k.startswith("_")}, "work_shift": is_shift(e)}
+    if start_only(e):
+        out.update(end="", end_iso="", note=f"starts at {e['start']}; {NO_END}")
+    return out
+
+
+NO_END = "the end time isn't listed, so don't guess it or call him free afterwards"
 
 
 def shift_rule_set() -> bool:
@@ -129,6 +136,11 @@ def is_shift(e: dict) -> bool:
     cal, title = e.get("calendar", "").casefold(), e["summary"].casefold()
     return ((not settings.work_calendars or cal in [c.casefold() for c in settings.work_calendars])
             and (not settings.work_titles or any(t.casefold() in title for t in settings.work_titles)))
+
+
+def start_only(e: dict) -> bool:
+    """A work shift whose calendar entry only marks the start, so when it ends isn't known."""
+    return not e["all_day"] and e["_end"] - e["_start"] <= START_ONLY and is_shift(e)
 
 
 # ---------------------------------------------------------------------------- days
@@ -325,6 +337,12 @@ class CalendarFeed:
         now = self.now()
         return [e for e in self._events if is_shift(e) and e["_end"] > now]
 
+    def maybe_at_work(self) -> list[dict]:
+        """Start-only shifts that began earlier today: he may still be there, nobody can tell from the calendar."""
+        self._check()
+        now = self.now()
+        return [e for e in self._events if start_only(e) and e["_start"] <= now and e["_start"].date() == now.date()]
+
     async def today(self) -> list[dict]:
         """For the HUD and briefing: today's events from memory, or CalendarUnavailable."""
         d = self.now().date()
@@ -342,6 +360,8 @@ class CalendarFeed:
         s, f = e["_start"], e["_end"]
         if e["all_day"]:
             when = "all day"
+        elif start_only(e):
+            when = f"starts {e['start']} (end time not listed)"
         else:
             when = e["start"] + (f" to {e['end']}" if f > s else "")
             if day and s.date() < day:
@@ -364,6 +384,8 @@ class CalendarFeed:
             on = self.between(_midnight(d, self.tz), _midnight(d + timedelta(days=1), self.tz))
             out.append(f"- {name}: " + ("; ".join(self.line(e, d) for e in on[:12]) or "nothing")
                        + (f"; and {len(on) - 12} more" if len(on) > 12 else ""))
+        if any(start_only(e) for e in self.between(_midnight(today, self.tz), _midnight(today + timedelta(days=days), self.tz))):
+            out.append(f"Where a shift says 'end time not listed', {NO_END}.")
         if shift_rule_set():
             nxt = [f"{e['_start'].strftime('%A %B %-d')}, {self.line(e)}" for e in self.shifts()[:3]]
             out.append("Next work shifts: " + ("; ".join(nxt) or f"none in the next {DAYS_AHEAD} days") + ".")

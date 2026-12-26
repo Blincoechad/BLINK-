@@ -330,8 +330,11 @@ async def calendar_work_shifts(day: str = ""):
         if not shifts and feed.warning():
             raise CalendarUnavailable(feed.warning())
         now = feed.now()
-        return _listing([e for e in shifts if e["_start"] > now][:5], showing="next shifts",
-                        at_work_now=any(e["_start"] <= now for e in shifts))
+        begun = feed.maybe_at_work()
+        at_work = any(e["_start"] <= now and e not in begun for e in shifts)
+        if begun and not at_work:
+            at_work = f"unknown: a shift started at {begun[-1]['start']} and its end time isn't listed"
+        return _listing([e for e in shifts if e["_start"] > now][:5], showing="next shifts", at_work_now=at_work)
     except Exception as e:
         return _failed(e)
 
